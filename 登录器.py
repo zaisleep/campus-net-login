@@ -48,7 +48,7 @@ from tkinter import ttk
 
 # ============ 目录与默认配置 ============
 APP_NAME = "登录器"
-APP_VERSION = "1.3.2"
+APP_VERSION = "1.4.0"
 GITHUB_OWNER = "zaisleep"   # GitHub 用户名（更新检查用）
 GITHUB_REPO = "campus-net-login"
 _BASE_DIR = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
@@ -700,7 +700,6 @@ _SYSOPT_MARK = os.path.join(_DATA_DIR, "system_tweaks.json")
 def run_sysopt() -> str:
     """一键优化：关闭网卡省电、无线适配器省电、PCIe 节能（需管理员权限）。
     返回结果文案。"""
-    import subprocess
     done = []
 
     def sh(cmd):
@@ -912,7 +911,13 @@ _AUMID = "登录器.CampusLogin"
 
 
 def _exe_path():
-    return os.path.abspath(sys.argv[0] if getattr(sys, "frozen", False) else __file__)
+    """当前 exe 路径：frozen 为自身 exe；源码运行回退同目录 exe，否则脚本本身"""
+    if getattr(sys, "frozen", False):
+        return os.path.abspath(sys.executable)
+    cand = os.path.join(os.path.dirname(os.path.abspath(__file__)), "登录器.exe")
+    if os.path.exists(cand):
+        return cand
+    return os.path.abspath(__file__)
 
 
 def ensure_aumid():
@@ -1525,16 +1530,6 @@ def ensure_autostart():
             autostart_set(True)
     except Exception:
         pass
-
-
-def _exe_path():
-    """返回应被卸载删除的 exe 路径（frozen 为自身；源码运行时回退同目录 exe 或脚本）"""
-    if getattr(sys, "frozen", False):
-        return os.path.abspath(sys.executable)
-    cand = os.path.join(os.path.dirname(os.path.abspath(__file__)), "登录器.exe")
-    if os.path.exists(cand):
-        return cand
-    return os.path.abspath(__file__)
 
 
 def uninstall_cleanup():
