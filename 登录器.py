@@ -32,10 +32,12 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import queue
 import time
 import urllib.parse
+import urllib.request
 import webbrowser
 import winreg
 
@@ -45,7 +47,7 @@ from tkinter import ttk
 
 # ============ 目录与默认配置 ============
 APP_NAME = "登录器"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 GITHUB_OWNER = "zaisleep"   # GitHub 用户名（更新检查用）
 GITHUB_REPO = "campus-net-login"
 _BASE_DIR = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
@@ -523,9 +525,10 @@ def _ver_tuple(v: str):
 
 
 def check_latest(owner: str, repo: str, timeout: float = 8.0):
-    """查询 GitHub 最新 Release，返回 {tag, name, body, url}；失败返回 None。
+    """查询 GitHub 最新 Release，返回 {tag, name, body, url, assets}；失败返回 None。
 
     仅用户主动点击「检查更新」时调用（走 api.github.com），与登录主流程无关。
+    assets 为 [{"name", "url", "size"}]，用于自动更新下载安装包。
     """
     if not owner:
         return None
@@ -541,12 +544,109 @@ def check_latest(owner: str, repo: str, timeout: float = 8.0):
             data = json.loads(resp.read(20000).decode("utf-8", "replace"))
         finally:
             conn.close()
+        assets = []
+        for a in data.get("assets") or []:
+            if isinstance(a, dict) and a.get("browser_download_url"):
+                assets.append({"name": str(a.get("name", "")),
+                               "url": str(a.get("browser_download_url", "")),
+                               "size": int(a.get("size", 0) or 0)})
         return {"tag": str(data.get("tag_name", "")),
                 "name": str(data.get("name", "")),
                 "body": str(data.get("body", "")),
-                "url": str(data.get("html_url", ""))}
+                "url": str(data.get("html_url", "")),
+                "assets": assets}
     except Exception:
         return None
+
+
+def pick_update_asset(info):
+    """从 Release 资产里挑主程序 exe（优先同名「登录器.exe」），没有返回 None"""
+    assets = (info or {}).get("assets") or []
+    exes = [a for a in assets if str(a.get("name", "")).lower().endswith(".exe")
+            and a.get("url")]
+    for a in exes:
+        if a.get("name") == APP_NAME + ".exe":
+            return a
+    return exes[0] if exes else None
+
+
+def download_update(url: str, dest: str, progress=None, timeout: float = 15.0):
+    """下载新版 exe 到 dest。progress(已下载字节, 总字节) 回调（总字节可能为 0）。
+
+    先写 dest.part，校验 MZ 头与大小后原子改名，避免半截文件误覆盖。
+    """
+    if not url:
+        return False
+    part = dest + ".part"
+    try:
+        req = urllib.request.Request(
+            url, headers={"User-Agent": "CampusLogin/%s" % APP_VERSION})
+        got = 0
+        with urllib.request.urlopen(req, timeout=timeout) as r, open(part, "wb") as f:
+            total = int(r.headers.get("Content-Length") or 0)
+            while True:
+                chunk = r.read(64 * 1024)
+                if not chunk:
+                    break
+                got += len(chunk)
+                if got > 200 * 1024 * 1024:
+                    raise ValueError("更新文件过大")
+                f.write(chunk)
+                if progress:
+                    progress(got, total)
+        with open(part, "rb") as f:
+            is_exe = f.read(2) == b"MZ"
+        if not is_exe or got < 100 * 1024:
+            raise ValueError("不是有效的程序文件")
+        os.replace(part, dest)
+        return True
+    except Exception:
+        try:
+            if os.path.exists(part):
+                os.remove(part)
+        except OSError:
+            pass
+        return False
+
+
+def stage_update(new_exe: str, target_exe: str, restart_args=("--config",)) -> bool:
+    """生成隐藏 cmd 替换脚本：等本进程退出 → 覆盖旧 exe → 重新启动。
+
+    运行中的 exe 不能被覆盖，所以由独立批处理在进程退出后抢占替换；
+    最多重试 60 秒（应对杀软扫描/句柄延迟释放），脚本执行完自删。
+    """
+    try:
+        bat = os.path.join(tempfile.gettempdir(),
+                           "登录器_更新_%d.bat" % int(time.time() * 1000))
+        args = " ".join('"%s"' % a for a in restart_args)
+        cmd = "\r\n".join([
+            "@echo off",
+            'set "NEW=%s"' % new_exe,
+            'set "CUR=%s"' % target_exe,
+            "set N=60",
+            ":loop",
+            'move /y "%NEW%" "%CUR%" >nul 2>&1',
+            "if not errorlevel 1 goto done",
+            "set /a N-=1",
+            "if %N% leq 0 goto done",
+            "timeout /t 1 /nobreak >nul",
+            "goto loop",
+            ":done",
+            'start "" "%CUR%" ' + args,
+            'start /b "" cmd /c del "%~f0" >nul 2>&1',
+            "exit /b",
+            "",
+        ])
+        # cmd 默认按系统 ANSI(GBK) 读批处理，中文路径必须用 mbcs 写
+        with open(bat, "w", encoding="mbcs", errors="replace") as f:
+            f.write(cmd)
+        subprocess.Popen(["cmd.exe", "/c", bat],
+                         creationflags=0x08000000,  # CREATE_NO_WINDOW
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, close_fds=True)
+        return True
+    except Exception:
+        return False
 
 
 def login() -> bool:
@@ -1684,6 +1784,18 @@ class _ConfigUI:
             elif isinstance(item, tuple) and len(item) == 2 and item[0] == "update":
                 # 更新检查结果（后台线程回传）
                 self._apply_update_result(item[1])
+            elif isinstance(item, tuple) and len(item) == 2 and item[0] == "update_progress":
+                pct = item[1]
+                self.btn_update.configure(
+                    text=("正在下载 %d%%" % pct) if pct is not None else "正在下载…")
+            elif isinstance(item, tuple) and len(item) == 2 and item[0] == "update_failed":
+                self._updating = False
+                self.btn_update.configure(text="更新失败，点击重试", fg=P["err"], cursor="hand2")
+                self.btn_update.bind("<Button-1>", lambda _e: self._start_update())
+            elif isinstance(item, tuple) and len(item) == 2 and item[0] == "update_ready":
+                self.lbl_ver.configure(text="更新已下载，正在安装…")
+                self.btn_update.configure(text="正在重启…", fg=P["ok"], cursor="arrow")
+                self.root.after(300, self._on_close)
             else:
                 kind, ip, online = item
                 self._apply_status(kind, ip, online)
@@ -1805,15 +1917,24 @@ class _ConfigUI:
 
     def _apply_update_result(self, info):
         self._updating = False
+        self._pending_update = None
         self.lbl_ver.configure(text="当前版本 v" + APP_VERSION)
         if info is None:
             self.btn_update.configure(text="检查失败，点击重试", fg=P["err"], cursor="hand2")
             self.btn_update.bind("<Button-1>", lambda _e: self._check_update())
             return
         if _ver_tuple(info["tag"]) > _ver_tuple(APP_VERSION):
-            self.lbl_ver.configure(text="当前版本 v%s → 新版 v%s" % (APP_VERSION, info["tag"].lstrip("v")))
-            self.btn_update.configure(text="下载 v" + info["tag"].lstrip("v"), fg=P["ok"], cursor="hand2")
-            if info["url"]:
+            new_ver = info["tag"].lstrip("v")
+            self.lbl_ver.configure(text="当前版本 v%s → 新版 v%s" % (APP_VERSION, new_ver))
+            asset = pick_update_asset(info)
+            if asset and getattr(sys, "frozen", False):
+                # 有 exe 安装包且在打包运行环境：一键下载并自动替换安装
+                self._pending_update = info
+                self.btn_update.configure(text="立即更新", fg=P["ok"], cursor="hand2")
+                self.btn_update.bind("<Button-1>", lambda _e: self._start_update())
+            elif info["url"]:
+                # 无安装包资产或源码运行（无法自替换）：退回打开下载页
+                self.btn_update.configure(text="下载 v" + new_ver, fg=P["ok"], cursor="hand2")
                 self.btn_update.bind("<Button-1>", lambda _e: webbrowser.open(info["url"]))
             else:
                 self.btn_update.bind("<Button-1>", lambda _e: self._check_update())
@@ -1821,6 +1942,45 @@ class _ConfigUI:
             self.lbl_ver.configure(text="当前版本 v%s（已是最新）" % APP_VERSION)
             self.btn_update.configure(text="已是最新版本", fg=P["dim"], cursor="arrow")
             self.btn_update.bind("<Button-1>", lambda _e: self._check_update())
+
+    def _start_update(self):
+        """一键自动更新：后台下载新版 exe → 生成替换脚本 → 退出并重启"""
+        if getattr(self, "_updating", False) or not getattr(self, "_pending_update", None):
+            return
+        asset = pick_update_asset(self._pending_update)
+        if not asset:
+            self._check_update()
+            return
+        self._updating = True
+        self.btn_update.configure(text="正在下载…", fg=P["acc"], cursor="arrow")
+        threading.Thread(target=self._download_update_bg, args=(asset,), daemon=True).start()
+
+    def _download_update_bg(self, asset):
+        cur = os.path.abspath(sys.executable)
+        dest = cur + ".new"
+        try:
+            # 可写性探测：exe 目录不可写（如 Program Files）时落到临时目录
+            with open(dest, "wb"):
+                pass
+        except OSError:
+            dest = os.path.join(tempfile.gettempdir(), "登录器_新版本.exe")
+        last = [0.0]
+
+        def on_prog(got, total):
+            now = time.time()
+            if now - last[0] < 0.15 and (total == 0 or got < total):
+                return
+            last[0] = now
+            self._q.put(("update_progress", int(got * 100 / total) if total else None))
+
+        if not download_update(asset["url"], dest, progress=on_prog):
+            self._q.put(("update_failed", None))
+            return
+        self._q.put(("update_progress", 100))
+        if stage_update(dest, cur):
+            self._q.put(("update_ready", None))
+        else:
+            self._q.put(("update_failed", None))
 
     def _save(self) -> bool:
         data = self._collect()
