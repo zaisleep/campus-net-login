@@ -47,7 +47,7 @@ from tkinter import ttk
 
 # ============ 目录与默认配置 ============
 APP_NAME = "登录器"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 GITHUB_OWNER = "zaisleep"   # GitHub 用户名（更新检查用）
 GITHUB_REPO = "campus-net-login"
 _BASE_DIR = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
@@ -570,10 +570,11 @@ def pick_update_asset(info):
     return exes[0] if exes else None
 
 
-def download_update(url: str, dest: str, progress=None, timeout: float = 15.0):
+def download_update(url: str, dest: str, progress=None, timeout: float = 15.0, cancel=None):
     """下载新版 exe 到 dest。progress(已下载字节, 总字节) 回调（总字节可能为 0）。
 
     先写 dest.part，校验 MZ 头与大小后原子改名，避免半截文件误覆盖。
+    cancel 为 threading.Event：置位后中止下载并清理临时文件，返回 False。
     """
     if not url:
         return False
@@ -585,6 +586,8 @@ def download_update(url: str, dest: str, progress=None, timeout: float = 15.0):
         with urllib.request.urlopen(req, timeout=timeout) as r, open(part, "wb") as f:
             total = int(r.headers.get("Content-Length") or 0)
             while True:
+                if cancel is not None and cancel.is_set():
+                    raise InterruptedError("用户取消更新")
                 chunk = r.read(64 * 1024)
                 if not chunk:
                     break
@@ -1368,6 +1371,136 @@ def _load_win_state():
         return 0, 0, None, None
 
 
+class _UpdateDialog:
+    """更新进度小窗：与主界面同一套配色/圆角/字体（跟随明暗主题）"""
+
+    BAR_H = 14
+
+    def __init__(self, parent, new_ver: str, on_cancel=None):
+        self._parent = parent
+        self._on_cancel = on_cancel
+        self._frac = 0.0
+        self._state = "downloading"
+        self.top = tk.Toplevel(parent)
+        self.top.withdraw()
+        self.top.title(APP_NAME + " · 正在更新")
+        self.top.configure(bg=P["bg"])
+        self.top.resizable(False, False)
+        self.top.transient(parent)
+        try:
+            _set_window_icon(self.top)
+        except Exception:
+            pass
+        _set_titlebar_dark(self.top, _THEME == "dark")
+        self.top.protocol("WM_DELETE_WINDOW", self._cancel)
+
+        body = tk.Frame(self.top, bg=P["bg"])
+        body.pack(fill="both", expand=True, padx=24, pady=18)
+
+        self.lbl_title = tk.Label(body, text="发现新版本 v" + new_ver, bg=P["bg"],
+                                  fg=P["txt"], font=(FONT, 12, "bold"), anchor="w")
+        self.lbl_title.pack(fill="x")
+        self.lbl_sub = tk.Label(body, text="正在下载更新包…", bg=P["bg"], fg=P["muted"],
+                                font=(FONT, 9), anchor="w")
+        self.lbl_sub.pack(fill="x", pady=(4, 0))
+
+        self.bar = tk.Canvas(body, width=372, height=self.BAR_H, bg=P["bg"],
+                             highlightthickness=0, bd=0)
+        self.bar.pack(fill="x", pady=(16, 0))
+        self.bar.bind("<Configure>", lambda _e: self._draw_bar())
+
+        row = tk.Frame(body, bg=P["bg"])
+        row.pack(fill="x", pady=(8, 0))
+        self.lbl_detail = tk.Label(row, text="准备下载…", bg=P["bg"], fg=P["dim"],
+                                   font=(FONT, 8), anchor="w")
+        self.lbl_detail.pack(side="left")
+        self.lbl_pct = tk.Label(row, text="0%", bg=P["bg"], fg=P["txt"],
+                                font=(FONT, 10, "bold"), anchor="e")
+        self.lbl_pct.pack(side="right")
+
+        btns = tk.Frame(body, bg=P["bg"])
+        btns.pack(fill="x", pady=(14, 0))
+        self.btn_cancel = _RoundBtn(btns, "取消", self._cancel, primary=False,
+                                    width=84, height=30)
+        self.btn_cancel.pack(side="right")
+
+        # 居中加入父窗口
+        self.top.update_idletasks()
+        w = max(420, self.top.winfo_reqwidth())
+        h = self.top.winfo_reqheight()
+        try:
+            px, py = parent.winfo_x(), parent.winfo_y()
+            pw, ph = parent.winfo_width(), parent.winfo_height()
+        except tk.TclError:
+            px = py = pw = ph = 0
+        if pw > w and ph > h and px != 0:
+            x = px + (pw - w) // 2
+            y = py + (ph - h) // 2
+        else:
+            x = (parent.winfo_screenwidth() - w) // 2
+            y = (parent.winfo_screenheight() - h) // 3
+        self.top.geometry("%dx%d+%d+%d" % (w, h, x, y))
+        self.top.deiconify()
+        self.top.lift()
+        self.top.after(40, lambda: _apply_round_corner(self.top))
+
+    def _cancel(self):
+        if self._state == "downloading" and self._on_cancel:
+            self._on_cancel()
+
+    def set_cancelling(self):
+        self.lbl_sub.configure(text="正在取消…")
+        self.btn_cancel.set_text("取消中…")
+
+    def set_progress(self, got: int, total: int):
+        if self._state != "downloading":
+            return
+        self._frac = max(0.0, min(1.0, (got / total) if total else 0.0))
+        self._draw_bar()
+        if total:
+            self.lbl_pct.configure(text="%d%%" % int(self._frac * 100))
+            self.lbl_detail.configure(
+                text="%.1f / %.1f MB" % (got / 1048576.0, total / 1048576.0))
+        else:
+            self.lbl_pct.configure(text="")
+            self.lbl_detail.configure(text="已下载 %.1f MB" % (got / 1048576.0))
+
+    def set_done(self):
+        self._state = "done"
+        self._frac = 1.0
+        self._draw_bar()
+        self.lbl_sub.configure(text="下载完成，正在覆盖安装并重启…")
+        self.lbl_pct.configure(text="100%")
+        self.btn_cancel.set_text("正在重启…")
+
+    def close(self):
+        try:
+            self.top.destroy()
+        except tk.TclError:
+            pass
+
+    def _draw_bar(self):
+        try:
+            w = self.bar.winfo_width()
+        except tk.TclError:
+            return
+        if w <= 4:
+            return
+        self.bar.delete("all")
+        h = self.BAR_H
+        r = h / 2.0
+        _round_rect(self.bar, 0, 0, w, h, r, fill=P["inp"])
+        if self._frac <= 0:
+            return
+        color = P["ok"] if self._state == "done" else P["acc"]
+        fw = min(w, max(h, int(w * self._frac)))
+        _round_rect(self.bar, 0, 0, fw, h, r, fill=color)
+        if fw > 16:
+            # 顶部一条柔和高光，和主界面的渐变质感一致
+            self.bar.create_line(r + 2, 3.5, fw - r - 2, 3.5,
+                                 fill=_blend_hex(color, "#FFFFFF", 0.30), width=2)
+
+
 class _ConfigUI:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -1451,6 +1584,7 @@ class _ConfigUI:
 
     def _on_close(self):
         """关闭前保存用户拖拽过的窗口尺寸与位置"""
+        self._close_update_dialog()
         try:
             if getattr(self, "_poll_job", None):
                 self.root.after_cancel(self._poll_job)
@@ -1785,17 +1919,27 @@ class _ConfigUI:
                 # 更新检查结果（后台线程回传）
                 self._apply_update_result(item[1])
             elif isinstance(item, tuple) and len(item) == 2 and item[0] == "update_progress":
-                pct = item[1]
-                self.btn_update.configure(
-                    text=("正在下载 %d%%" % pct) if pct is not None else "正在下载…")
+                dlg = getattr(self, "_update_dlg", None)
+                if dlg is not None:
+                    got, total = item[1]
+                    dlg.set_progress(got, total)
             elif isinstance(item, tuple) and len(item) == 2 and item[0] == "update_failed":
                 self._updating = False
+                self._close_update_dialog()
                 self.btn_update.configure(text="更新失败，点击重试", fg=P["err"], cursor="hand2")
                 self.btn_update.bind("<Button-1>", lambda _e: self._start_update())
+            elif isinstance(item, tuple) and len(item) == 2 and item[0] == "update_cancelled":
+                self._updating = False
+                self._close_update_dialog()
+                self.btn_update.configure(text="立即更新", fg=P["ok"], cursor="hand2")
+                self.btn_update.bind("<Button-1>", lambda _e: self._start_update())
             elif isinstance(item, tuple) and len(item) == 2 and item[0] == "update_ready":
+                dlg = getattr(self, "_update_dlg", None)
+                if dlg is not None:
+                    dlg.set_done()
                 self.lbl_ver.configure(text="更新已下载，正在安装…")
                 self.btn_update.configure(text="正在重启…", fg=P["ok"], cursor="arrow")
-                self.root.after(300, self._on_close)
+                self.root.after(900, self._finish_update)
             else:
                 kind, ip, online = item
                 self._apply_status(kind, ip, online)
@@ -1944,7 +2088,7 @@ class _ConfigUI:
             self.btn_update.bind("<Button-1>", lambda _e: self._check_update())
 
     def _start_update(self):
-        """一键自动更新：后台下载新版 exe → 生成替换脚本 → 退出并重启"""
+        """一键自动更新：弹出进度窗 → 后台下载新版 exe → 生成替换脚本 → 退出并重启"""
         if getattr(self, "_updating", False) or not getattr(self, "_pending_update", None):
             return
         asset = pick_update_asset(self._pending_update)
@@ -1952,8 +2096,34 @@ class _ConfigUI:
             self._check_update()
             return
         self._updating = True
+        self._update_cancel = threading.Event()
         self.btn_update.configure(text="正在下载…", fg=P["acc"], cursor="arrow")
+        self._open_update_dialog(self._pending_update["tag"].lstrip("v"))
         threading.Thread(target=self._download_update_bg, args=(asset,), daemon=True).start()
+
+    def _open_update_dialog(self, new_ver):
+        self._close_update_dialog()
+        self._update_dlg = _UpdateDialog(self.root, new_ver, on_cancel=self._cancel_update)
+
+    def _close_update_dialog(self):
+        dlg = getattr(self, "_update_dlg", None)
+        if dlg is not None:
+            dlg.close()
+            self._update_dlg = None
+
+    def _cancel_update(self):
+        """用户点「取消」或关进度窗：中止下载（不替换、不退出）"""
+        ev = getattr(self, "_update_cancel", None)
+        if ev is not None and getattr(self, "_updating", False) and not ev.is_set():
+            ev.set()
+            dlg = getattr(self, "_update_dlg", None)
+            if dlg is not None:
+                dlg.set_cancelling()
+
+    def _finish_update(self):
+        """下载就绪：关掉进度窗，退出主进程，由后台脚本覆盖 exe 并重启"""
+        self._close_update_dialog()
+        self._on_close()
 
     def _download_update_bg(self, asset):
         cur = os.path.abspath(sys.executable)
@@ -1965,18 +2135,22 @@ class _ConfigUI:
         except OSError:
             dest = os.path.join(tempfile.gettempdir(), "登录器_新版本.exe")
         last = [0.0]
+        stat = {"got": 0, "total": 0}
+        ev = getattr(self, "_update_cancel", None)
 
         def on_prog(got, total):
+            stat["got"], stat["total"] = got, total
             now = time.time()
             if now - last[0] < 0.15 and (total == 0 or got < total):
                 return
             last[0] = now
-            self._q.put(("update_progress", int(got * 100 / total) if total else None))
+            self._q.put(("update_progress", (got, total)))
 
-        if not download_update(asset["url"], dest, progress=on_prog):
-            self._q.put(("update_failed", None))
+        if not download_update(asset["url"], dest, progress=on_prog, cancel=ev):
+            self._q.put(("update_cancelled" if (ev is not None and ev.is_set())
+                         else "update_failed", None))
             return
-        self._q.put(("update_progress", 100))
+        self._q.put(("update_progress", (stat["got"] or 1, stat["total"] or stat["got"] or 1)))
         if stage_update(dest, cur):
             self._q.put(("update_ready", None))
         else:
