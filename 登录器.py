@@ -29,6 +29,7 @@ import http.client
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -47,7 +48,7 @@ from tkinter import ttk
 
 # ============ 目录与默认配置 ============
 APP_NAME = "登录器"
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.3.2"
 GITHUB_OWNER = "zaisleep"   # GitHub 用户名（更新检查用）
 GITHUB_REPO = "campus-net-login"
 _BASE_DIR = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
@@ -1313,15 +1314,26 @@ class _GlassScrollbar(tk.Canvas):
 class _RoundBtn(tk.Canvas):
     """Canvas 自绘圆角按钮：hover 变色、按下变深、点击执行命令（QQ 按钮三段反馈）"""
 
-    def __init__(self, parent, text, cmd, primary=False, width=110, height=34):
+    def __init__(self, parent, text, cmd, primary=False, danger=False, width=110, height=34):
         super().__init__(parent, width=width, height=height, bg=P["bg"],
                          highlightthickness=0, bd=0)
         self._text, self._cmd = text, cmd
         self._bw, self._bh = width, height
-        self.fill = P["acc"] if primary else P["btn"]
-        self.hover = P["acc_d"] if primary else P["btn_f"]
-        self.press = P["acc_p"] if primary else P["btn_p"]
-        self.fg = P["acc_fg"] if primary else P["btn_txt"]
+        if danger:
+            self.fill = P["err"]
+            self.hover = _blend_hex(P["err"], "#FFFFFF", 0.16)
+            self.press = _blend_hex(P["err"], "#000000", 0.18)
+            self.fg = "#FFFFFF"
+        elif primary:
+            self.fill = P["acc"]
+            self.hover = P["acc_d"]
+            self.press = P["acc_p"]
+            self.fg = P["acc_fg"]
+        else:
+            self.fill = P["btn"]
+            self.hover = P["btn_f"]
+            self.press = P["btn_p"]
+            self.fg = P["btn_txt"]
         self._hover = False
         self.bind("<Button-1>", lambda _e: cmd())
         self.bind("<Enter>", self._enter)
@@ -1513,6 +1525,68 @@ def ensure_autostart():
             autostart_set(True)
     except Exception:
         pass
+
+
+def _exe_path():
+    """返回应被卸载删除的 exe 路径（frozen 为自身；源码运行时回退同目录 exe 或脚本）"""
+    if getattr(sys, "frozen", False):
+        return os.path.abspath(sys.executable)
+    cand = os.path.join(os.path.dirname(os.path.abspath(__file__)), "登录器.exe")
+    if os.path.exists(cand):
+        return cand
+    return os.path.abspath(__file__)
+
+
+def uninstall_cleanup():
+    """卸载清理：删除「校园网登录器」计划任务 + 清空数据目录。返回清理项列表（供日志）。"""
+    done = []
+    try:
+        r = subprocess.run(["schtasks", "/delete", "/tn", _AUTOSTART_TASK, "/f"],
+                           capture_output=True, timeout=15)
+        done.append("计划任务" if r.returncode == 0 else "计划任务(不存在)")
+    except Exception:
+        pass
+    try:
+        if os.path.isdir(_DATA_DIR):
+            shutil.rmtree(_DATA_DIR, ignore_errors=True)
+        if not os.path.isdir(_DATA_DIR):
+            done.append("数据目录")
+    except Exception:
+        pass
+    return done
+
+
+def stage_uninstall():
+    """生成隐藏批处理：等本进程退出后删除自身 exe（运行中的 exe 无法直接删除），脚本自删。"""
+    try:
+        exe = _exe_path()
+        bat = os.path.join(tempfile.gettempdir(),
+                           "登录器_卸载_%d.bat" % int(time.time() * 1000))
+        cmd = "\r\n".join([
+            "@echo off",
+            'set "EXE=%s"' % exe,
+            "set N=40",
+            ":loop",
+            'del /f /q "%EXE%" >nul 2>&1',
+            'if not exist "%EXE%" goto done',
+            "set /a N-=1",
+            "if %N% leq 0 goto done",
+            "timeout /t 1 /nobreak >nul",
+            "goto loop",
+            ":done",
+            'start /b "" cmd /c del "%~f0" >nul 2>&1',
+            "exit /b",
+            "",
+        ])
+        with open(bat, "w", encoding="mbcs", errors="replace") as f:
+            f.write(cmd)
+        subprocess.Popen(["cmd.exe", "/c", bat],
+                         creationflags=0x08000000,  # CREATE_NO_WINDOW
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, close_fds=True)
+        return True
+    except Exception:
+        return False
 
 
 class _UpdateDialog:
@@ -1972,6 +2046,13 @@ class _ConfigUI:
                                 fg=P["dim"], font=(FONT, 8), wraplength=400)
         self.lbl_opt.pack(anchor="w", pady=(4, 0))
 
+        # ---- 高级设置：卸载 ----
+        self.btn_uninst = tk.Button(
+            self.adv_frame, text="卸载本程序", relief="flat", bg=P["inp"],
+            activebackground=P["inp_f"], fg=P["err"], activeforeground=P["err"],
+            font=(FONT, 9), cursor="hand2", command=self._ask_uninstall, borderwidth=0, pady=6)
+        self.btn_uninst.pack(fill="x", pady=(12, 0))
+
         # ---- 概览页：版本与更新检查 ----
         ver_row = tk.Frame(self.page_over, bg=P["bg"])
         ver_row.pack(fill="x", padx=22, pady=(10, 0))
@@ -2224,6 +2305,38 @@ class _ConfigUI:
                 self.lbl_opt.configure(text="请求失败，请右键 exe 以管理员身份运行后再点此按钮", fg=P["err"])
         finally:
             self._opting = False
+
+    def _ask_uninstall(self):
+        """弹出深色确认窗，确认后执行卸载"""
+        top = tk.Toplevel(self.root)
+        top.title("卸载")
+        top.configure(bg=P["bg"])
+        top.transient(self.root)
+        top.grab_set()
+        top.resizable(False, False)
+        w, h = 400, 216
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - w) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - h) // 2
+        top.geometry("%dx%d+%d+%d" % (w, h, max(x, 0), max(y, 0)))
+        top.protocol("WM_DELETE_WINDOW", top.destroy)
+
+        tk.Label(top, text="卸载登录器？", bg=P["bg"], fg=P["txt"],
+                 font=(FONT, 12, "bold")).pack(pady=(20, 8))
+        tk.Label(top, text="将删除开机自动连接的计划任务、全部账号配置与日志，\n以及本程序文件（exe）。此操作不可恢复。",
+                 bg=P["bg"], fg=P["muted"], font=(FONT, 9), justify="center").pack(pady=(0, 16))
+
+        btns = tk.Frame(top, bg=P["bg"])
+        btns.pack(pady=(0, 16))
+        _RoundBtn(btns, "取消", top.destroy, primary=False, width=96, height=34).pack(side="left", padx=(0, 12))
+        _RoundBtn(btns, "确认卸载", lambda: (top.destroy(), self._do_uninstall()),
+                  danger=True, width=120, height=34).pack(side="left")
+
+    def _do_uninstall(self):
+        """执行卸载：清计划任务 + 清数据 → 生成删除 exe 的批处理 → 退出"""
+        done = uninstall_cleanup()
+        log("卸载：已清理 %s" % ("、".join(done) if done else "无"))
+        stage_uninstall()
+        self.root.destroy()
 
     def _collect(self):
         # 占位提示状态视为空值
