@@ -47,7 +47,7 @@ from tkinter import ttk
 
 # ============ 目录与默认配置 ============
 APP_NAME = "登录器"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 GITHUB_OWNER = "zaisleep"   # GitHub 用户名（更新检查用）
 GITHUB_REPO = "campus-net-login"
 _BASE_DIR = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
@@ -1393,6 +1393,119 @@ def _load_win_state():
         return 0, 0, None, None
 
 
+# ============ 开机自动连接（一键计划任务） ============
+_AUTOSTART_TASK = "校园网登录器"
+
+_AUTOSTART_XML = """<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>登录器：登录时、网络接通时触发一次。在线即退出，需要登录时登录一次。</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>__USER__</UserId>
+    </LogonTrigger>
+    <EventTrigger>
+      <Enabled>true</Enabled>
+      <Subscription>&lt;QueryList&gt;&lt;Query Id="0" Path="Microsoft-Windows-NetworkProfile/Operational"&gt;&lt;Select Path="Microsoft-Windows-NetworkProfile/Operational"&gt;*[System[(EventID=10000)]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
+    </EventTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>__USER__</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT3M</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>"__CMD__"</Command>
+      <Arguments>__ARGS__</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"""
+
+
+def _autostart_cmd():
+    """计划任务要执行的命令与参数（打包后是自身 exe，源码运行回退到同目录 exe 或解释器+脚本）"""
+    if getattr(sys, "frozen", False):
+        return sys.executable, "--headless"
+    cand = os.path.join(os.path.dirname(os.path.abspath(__file__)), "登录器.exe")
+    if os.path.exists(cand):
+        return cand, "--headless"
+    return sys.executable, '"%s" --headless' % os.path.abspath(__file__)
+
+
+def autostart_enabled():
+    """查询「校园网登录器」计划任务是否存在"""
+    try:
+        r = subprocess.run(["schtasks", "/query", "/tn", _AUTOSTART_TASK],
+                           capture_output=True, timeout=8)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def autostart_set(enabled: bool):
+    """一键开启/关闭「开机自动连接」计划任务，返回 (成功与否, 提示语)"""
+    try:
+        if enabled:
+            cmd, args = _autostart_cmd()
+            user = "%s\\%s" % (os.environ.get("USERDOMAIN", "") or ".",
+                               os.environ.get("USERNAME", ""))
+            xml = (_AUTOSTART_XML
+                   .replace("__USER__", user)
+                   .replace("__CMD__", cmd)
+                   .replace("__ARGS__", args))
+            path = os.path.join(tempfile.gettempdir(), "校园网登录器任务.xml")
+            # schtasks 解析 XML 需 UTF-16（带 BOM），UTF-8 会报“无法切换编码/文档语法”错误
+            with open(path, "w", encoding="utf-16") as f:
+                f.write(xml)
+            try:
+                r = subprocess.run(["schtasks", "/create", "/tn", _AUTOSTART_TASK,
+                                    "/xml", path, "/f"], capture_output=True, timeout=20)
+                ok = r.returncode == 0
+            finally:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            if not ok:
+                err = (r.stderr or r.stdout or b"").decode("utf-8", "replace").strip()
+                hint = "注册失败，请以管理员身份运行本程序后再试"
+                return False, (hint if not err else "%s（%s）" % (hint, err[:60]))
+            return True, "已开启：开机 / 联网时自动检测并登录"
+        else:
+            r = subprocess.run(["schtasks", "/delete", "/tn", _AUTOSTART_TASK, "/f"],
+                               capture_output=True, timeout=20)
+            if r.returncode != 0:
+                return False, "关闭失败，请以管理员身份运行本程序后再试"
+            return True, "已关闭：不再自动登录"
+    except Exception as e:
+        return False, "操作失败：%s" % e
+
+
 class _UpdateDialog:
     """更新进度小窗：沿用主界面的视觉语言（深色圆角 + 顶部渐变头图 + 主色进度条）"""
 
@@ -1850,6 +1963,20 @@ class _ConfigUI:
                                 fg=P["dim"], font=(FONT, 8), wraplength=400)
         self.lbl_opt.pack(anchor="w", pady=(4, 0))
 
+        # ---- 高级设置：开机自动连接（一键开关） ----
+        auto_row = tk.Frame(self.adv_frame, bg=P["bg"])
+        auto_row.pack(fill="x", pady=(12, 0))
+        tk.Label(auto_row, text="开机自动连接", bg=P["bg"], fg=P["muted"],
+                 font=(FONT, 9)).pack(anchor="w", pady=(0, 3))
+        self.btn_auto = tk.Button(
+            auto_row, text="", relief="flat", bg=P["btn"],
+            activebackground=P["btn_f"], fg=P["btn_txt"], activeforeground=P["btn_txt"],
+            font=(FONT, 9), cursor="hand2", command=self._toggle_autostart, borderwidth=0, pady=7)
+        self.btn_auto.pack(fill="x")
+        self.lbl_auto = tk.Label(auto_row, text="", bg=P["bg"], fg=P["dim"],
+                                 font=(FONT, 8), wraplength=400, justify="left")
+        self.lbl_auto.pack(anchor="w", pady=(4, 0))
+
         # ---- 概览页：版本与更新检查 ----
         ver_row = tk.Frame(self.page_over, bg=P["bg"])
         ver_row.pack(fill="x", padx=22, pady=(10, 0))
@@ -1888,6 +2015,7 @@ class _ConfigUI:
         self.btn_refresh.pack(side="right")
 
         self._load_values()
+        self._refresh_autostart()
         self._q = queue.Queue()
         threading.Thread(target=self._bg_status, daemon=True).start()
         self._poll_job = self.root.after(1000, self._poll_status)
@@ -2102,6 +2230,29 @@ class _ConfigUI:
                 self.lbl_opt.configure(text="请求失败，请右键 exe 以管理员身份运行后再点此按钮", fg=P["err"])
         finally:
             self._opting = False
+
+    def _apply_autostart_state(self, on):
+        self._autostart_on = on
+        if on:
+            self.btn_auto.configure(text="已开启 · 点击关闭", fg=P["ok"])
+        else:
+            self.btn_auto.configure(text="未开启 · 点击开启", fg=P["muted"])
+
+    def _refresh_autostart(self):
+        self._apply_autostart_state(autostart_enabled())
+
+    def _toggle_autostart(self):
+        """一键开启/关闭「开机自动连接」计划任务"""
+        if getattr(self, "_autotoggling", False):
+            return
+        self._autotoggling = True
+        try:
+            target = not getattr(self, "_autostart_on", False)
+            ok, msg = autostart_set(target)
+            self._apply_autostart_state(target if ok else self._autostart_on)
+            self.lbl_auto.configure(text=msg, fg=P["ok"] if ok else P["err"])
+        finally:
+            self._autotoggling = False
 
     def _collect(self):
         # 占位提示状态视为空值
