@@ -1506,6 +1506,15 @@ def autostart_set(enabled: bool):
         return False, "操作失败：%s" % e
 
 
+def ensure_autostart():
+    """默认开启「开机自动连接」：计划任务不存在时自动注册，失败静默（不打扰用户）"""
+    try:
+        if not autostart_enabled():
+            autostart_set(True)
+    except Exception:
+        pass
+
+
 class _UpdateDialog:
     """更新进度小窗：沿用主界面的视觉语言（深色圆角 + 顶部渐变头图 + 主色进度条）"""
 
@@ -1963,20 +1972,6 @@ class _ConfigUI:
                                 fg=P["dim"], font=(FONT, 8), wraplength=400)
         self.lbl_opt.pack(anchor="w", pady=(4, 0))
 
-        # ---- 高级设置：开机自动连接（一键开关） ----
-        auto_row = tk.Frame(self.adv_frame, bg=P["bg"])
-        auto_row.pack(fill="x", pady=(12, 0))
-        tk.Label(auto_row, text="开机自动连接", bg=P["bg"], fg=P["muted"],
-                 font=(FONT, 9)).pack(anchor="w", pady=(0, 3))
-        self.btn_auto = tk.Button(
-            auto_row, text="", relief="flat", bg=P["btn"],
-            activebackground=P["btn_f"], fg=P["btn_txt"], activeforeground=P["btn_txt"],
-            font=(FONT, 9), cursor="hand2", command=self._toggle_autostart, borderwidth=0, pady=7)
-        self.btn_auto.pack(fill="x")
-        self.lbl_auto = tk.Label(auto_row, text="", bg=P["bg"], fg=P["dim"],
-                                 font=(FONT, 8), wraplength=400, justify="left")
-        self.lbl_auto.pack(anchor="w", pady=(4, 0))
-
         # ---- 概览页：版本与更新检查 ----
         ver_row = tk.Frame(self.page_over, bg=P["bg"])
         ver_row.pack(fill="x", padx=22, pady=(10, 0))
@@ -2015,7 +2010,6 @@ class _ConfigUI:
         self.btn_refresh.pack(side="right")
 
         self._load_values()
-        self._refresh_autostart()
         self._q = queue.Queue()
         threading.Thread(target=self._bg_status, daemon=True).start()
         self._poll_job = self.root.after(1000, self._poll_status)
@@ -2231,29 +2225,6 @@ class _ConfigUI:
         finally:
             self._opting = False
 
-    def _apply_autostart_state(self, on):
-        self._autostart_on = on
-        if on:
-            self.btn_auto.configure(text="已开启 · 点击关闭", fg=P["ok"])
-        else:
-            self.btn_auto.configure(text="未开启 · 点击开启", fg=P["muted"])
-
-    def _refresh_autostart(self):
-        self._apply_autostart_state(autostart_enabled())
-
-    def _toggle_autostart(self):
-        """一键开启/关闭「开机自动连接」计划任务"""
-        if getattr(self, "_autotoggling", False):
-            return
-        self._autotoggling = True
-        try:
-            target = not getattr(self, "_autostart_on", False)
-            ok, msg = autostart_set(target)
-            self._apply_autostart_state(target if ok else self._autostart_on)
-            self.lbl_auto.configure(text=msg, fg=P["ok"] if ok else P["err"])
-        finally:
-            self._autotoggling = False
-
     def _collect(self):
         # 占位提示状态视为空值
         def _val(e):
@@ -2441,6 +2412,8 @@ def run_config_gui():
 
 def main():
     load_config()
+    # 默认开启「开机自动连接」：计划任务不存在时后台静默注册，失败不打扰用户
+    threading.Thread(target=ensure_autostart, daemon=True).start()
     args = sys.argv[1:]
     headless = "--headless" in args
     if "--sysopt" in args:
