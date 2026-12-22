@@ -47,7 +47,7 @@ from tkinter import ttk
 
 # ============ 目录与默认配置 ============
 APP_NAME = "登录器"
-APP_VERSION = "1.2.3"
+APP_VERSION = "1.2.4"
 GITHUB_OWNER = "zaisleep"   # GitHub 用户名（更新检查用）
 GITHUB_REPO = "campus-net-login"
 _BASE_DIR = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
@@ -2261,13 +2261,21 @@ class _ConfigUI:
 
 
 def _set_window_icon(root):
+    """应用 D 图标：打包环境取 _MEIPASS，源码环境兼容 icon 子目录；用 default= 让后续 Toplevel 一并继承"""
     try:
+        cands = []
+        if getattr(sys, "frozen", False) and getattr(sys, "_MEIPASS", None):
+            cands.append(os.path.join(sys._MEIPASS, "campus_icon.ico"))
         base = os.path.dirname(os.path.abspath(sys.argv[0] if getattr(sys, "frozen", False) else __file__))
-        ico = os.path.join(base, "campus_icon.ico")
-        if getattr(sys, "frozen", False):
-            ico = os.path.join(sys._MEIPASS, "campus_icon.ico")
-        if os.path.exists(ico):
-            root.iconbitmap(ico)
+        cands.append(os.path.join(base, "campus_icon.ico"))
+        cands.append(os.path.join(base, "icon", "campus_icon.ico"))
+        for ico in cands:
+            if os.path.exists(ico):
+                try:
+                    root.iconbitmap(default=ico)
+                except Exception:
+                    root.iconbitmap(ico)
+                break
     except Exception:
         pass
 
