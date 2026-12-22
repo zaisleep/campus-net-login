@@ -47,7 +47,7 @@ from tkinter import ttk
 
 # ============ 目录与默认配置 ============
 APP_NAME = "登录器"
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.2.3"
 GITHUB_OWNER = "zaisleep"   # GitHub 用户名（更新检查用）
 GITHUB_REPO = "campus-net-login"
 _BASE_DIR = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
@@ -1077,12 +1077,34 @@ def enable_dpi_awareness():
 
 
 def _set_titlebar_dark(root, dark: bool):
+    """深/浅色标题栏：Win10 20H1+ 用 DWM 属性 20/19；Win11 22H2+ 再把标题栏/文字/边框配色对齐当前主题"""
     try:
-        hwnd = ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id()
+        try:
+            hwnd = int(root.wm_frame(), 16)
+        except Exception:
+            hwnd = 0
+        if not hwnd:
+            hwnd = ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id()
         v = ctypes.c_int(1 if dark else 0)
         for attr in (20, 19):
             ctypes.windll.dwmapi.DwmSetWindowAttribute(
                 hwnd, attr, ctypes.byref(v), ctypes.sizeof(v))
+        try:
+            if sys.getwindowsversion().build >= 22621:
+                def _colorref(hx):
+                    c = hx.lstrip("#")
+                    return (int(c[0:2], 16) | (int(c[2:4], 16) << 8)
+                            | (int(c[4:6], 16) << 16))
+                cap = ctypes.c_int(_colorref(P["side"]))
+                txt = ctypes.c_int(_colorref(P["txt"]))
+                bd = ctypes.c_int(_colorref(P["line"]))
+                # 35=DWMWA_CAPTION_COLOR 36=DWMWA_TEXT_COLOR 34=DWMWA_BORDER_COLOR
+                dwm = ctypes.windll.dwmapi.DwmSetWindowAttribute
+                dwm(hwnd, 35, ctypes.byref(cap), ctypes.sizeof(cap))
+                dwm(hwnd, 36, ctypes.byref(txt), ctypes.sizeof(txt))
+                dwm(hwnd, 34, ctypes.byref(bd), ctypes.sizeof(bd))
+        except Exception:
+            pass
     except Exception:
         pass
 
@@ -1372,15 +1394,18 @@ def _load_win_state():
 
 
 class _UpdateDialog:
-    """更新进度小窗：与主界面同一套配色/圆角/字体（跟随明暗主题）"""
+    """更新进度小窗：沿用主界面的视觉语言（深色圆角 + 顶部渐变头图 + 主色进度条）"""
 
-    BAR_H = 14
+    W = 460
+    HEAD_H = 96
+    BAR_H = 10
 
     def __init__(self, parent, new_ver: str, on_cancel=None):
         self._parent = parent
         self._on_cancel = on_cancel
         self._frac = 0.0
         self._state = "downloading"
+        self._new_ver = new_ver
         self.top = tk.Toplevel(parent)
         self.top.withdraw()
         self.top.title(APP_NAME + " · 正在更新")
@@ -1391,42 +1416,46 @@ class _UpdateDialog:
             _set_window_icon(self.top)
         except Exception:
             pass
-        _set_titlebar_dark(self.top, _THEME == "dark")
         self.top.protocol("WM_DELETE_WINDOW", self._cancel)
 
-        body = tk.Frame(self.top, bg=P["bg"])
-        body.pack(fill="both", expand=True, padx=24, pady=18)
+        # 顶部渐变头图：应用图标 + 标题 + 副标题（与主界面 hero 同一套渐变）
+        self.head = tk.Canvas(self.top, width=self.W, height=self.HEAD_H, bg=P["bg"],
+                              highlightthickness=0, bd=0)
+        self.head.pack(fill="x")
+        self.head.bind("<Configure>", lambda _e: self._draw_head())
 
-        self.lbl_title = tk.Label(body, text="发现新版本 v" + new_ver, bg=P["bg"],
-                                  fg=P["txt"], font=(FONT, 12, "bold"), anchor="w")
-        self.lbl_title.pack(fill="x")
+        # 主体：状态行 + 进度条 + 下载明细（大小 / 百分比）
+        body = tk.Frame(self.top, bg=P["bg"])
+        body.pack(fill="x", padx=28, pady=(2, 16))
         self.lbl_sub = tk.Label(body, text="正在下载更新包…", bg=P["bg"], fg=P["muted"],
                                 font=(FONT, 9), anchor="w")
-        self.lbl_sub.pack(fill="x", pady=(4, 0))
+        self.lbl_sub.pack(fill="x")
 
-        self.bar = tk.Canvas(body, width=372, height=self.BAR_H, bg=P["bg"],
+        self.bar = tk.Canvas(body, width=self.W - 56, height=self.BAR_H, bg=P["bg"],
                              highlightthickness=0, bd=0)
-        self.bar.pack(fill="x", pady=(16, 0))
+        self.bar.pack(fill="x", pady=(9, 0))
         self.bar.bind("<Configure>", lambda _e: self._draw_bar())
 
         row = tk.Frame(body, bg=P["bg"])
         row.pack(fill="x", pady=(8, 0))
         self.lbl_detail = tk.Label(row, text="准备下载…", bg=P["bg"], fg=P["dim"],
-                                   font=(FONT, 8), anchor="w")
+                                   font=(FONT, 9), anchor="w")
         self.lbl_detail.pack(side="left")
         self.lbl_pct = tk.Label(row, text="0%", bg=P["bg"], fg=P["txt"],
-                                font=(FONT, 10, "bold"), anchor="e")
+                                font=(FONT, 11, "bold"), anchor="e")
         self.lbl_pct.pack(side="right")
 
-        btns = tk.Frame(body, bg=P["bg"])
-        btns.pack(fill="x", pady=(14, 0))
-        self.btn_cancel = _RoundBtn(btns, "取消", self._cancel, primary=False,
-                                    width=84, height=30)
+        # 底部操作栏：分割线 + 右对齐按钮
+        tk.Frame(self.top, bg=P["line"], height=1).pack(fill="x")
+        foot = tk.Frame(self.top, bg=P["bg"])
+        foot.pack(fill="x", padx=28, pady=(14, 16))
+        self.btn_cancel = _RoundBtn(foot, "取消", self._cancel, primary=False,
+                                    width=108, height=34)
         self.btn_cancel.pack(side="right")
 
         # 居中加入父窗口
         self.top.update_idletasks()
-        w = max(420, self.top.winfo_reqwidth())
+        w = self.W
         h = self.top.winfo_reqheight()
         try:
             px, py = parent.winfo_x(), parent.winfo_y()
@@ -1442,7 +1471,51 @@ class _UpdateDialog:
         self.top.geometry("%dx%d+%d+%d" % (w, h, x, y))
         self.top.deiconify()
         self.top.lift()
-        self.top.after(40, lambda: _apply_round_corner(self.top))
+        # 窗口映射后再套系统外观：映射前 Tk 的外层 hwnd 还没定型，主题色设置会落空
+        self.top.after(30, self._apply_native_style)
+        self.top.after(220, self._apply_native_style)
+
+    def _apply_native_style(self):
+        try:
+            if not self.top.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        _set_titlebar_dark(self.top, _THEME == "dark")
+        _apply_round_corner(self.top)
+
+    def _draw_head(self, *_):
+        try:
+            w = self.head.winfo_width()
+        except tk.TclError:
+            return
+        if w <= 4:
+            return
+        cv = self.head
+        cv.delete("all")
+        h = self.HEAD_H
+        for y in range(0, h, 2):
+            cv.create_line(0, y, w, y, fill=_blend_hex("#232A42", P["bg"], y / float(h)))
+        # 图标块：圆角方块 + 下载箭头（完成时变绿底对勾）
+        done = self._state == "done"
+        chip = P["ok"] if done else P["acc"]
+        x0, y0 = 28, (h - 40) // 2
+        x1, y1 = x0 + 40, y0 + 40
+        _round_rect(cv, x0, y0, x1, y1, 11, fill=chip)
+        cv.create_line(x0 + 12, y0 + 2.5, x1 - 12, y0 + 2.5,
+                       fill=_blend_hex(chip, "#FFFFFF", 0.35), width=2)
+        cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+        if done:
+            cv.create_line(cx - 9, cy + 1, cx - 3, cy + 7, cx + 9, cy - 7,
+                           fill="#FFFFFF", width=3, joinstyle="round", capstyle="round")
+        else:
+            cv.create_line(cx, cy - 8, cx, cy + 7, fill="#FFFFFF", width=3, capstyle="round")
+            cv.create_line(cx - 7, cy, cx, cy + 7, cx + 7, cy,
+                           fill="#FFFFFF", width=3, joinstyle="round", capstyle="round")
+        cv.create_text(x1 + 16, y0 + 10, text="发现新版本 v" + self._new_ver, anchor="w",
+                       fill=P["txt"], font=(FONT, 13, "bold"))
+        cv.create_text(x1 + 16, y0 + 33, text="校园网自动连接 · 更新完成后自动重启", anchor="w",
+                       fill=P["muted"], font=(FONT, 9))
 
     def _cancel(self):
         if self._state == "downloading" and self._on_cancel:
@@ -1469,8 +1542,9 @@ class _UpdateDialog:
         self._state = "done"
         self._frac = 1.0
         self._draw_bar()
+        self._draw_head()
         self.lbl_sub.configure(text="下载完成，正在覆盖安装并重启…")
-        self.lbl_pct.configure(text="100%")
+        self.lbl_pct.configure(text="100%", fg=P["ok"])
         self.btn_cancel.set_text("正在重启…")
 
     def close(self):
@@ -1497,8 +1571,8 @@ class _UpdateDialog:
         _round_rect(self.bar, 0, 0, fw, h, r, fill=color)
         if fw > 16:
             # 顶部一条柔和高光，和主界面的渐变质感一致
-            self.bar.create_line(r + 2, 3.5, fw - r - 2, 3.5,
-                                 fill=_blend_hex(color, "#FFFFFF", 0.30), width=2)
+            self.bar.create_line(r + 2, 2.5, fw - r - 2, 2.5,
+                                 fill=_blend_hex(color, "#FFFFFF", 0.30), width=1.5)
 
 
 class _ConfigUI:
