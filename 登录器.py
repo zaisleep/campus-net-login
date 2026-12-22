@@ -1,0 +1,1921 @@
+# -*- coding: utf-8 -*-
+"""
+登录器 · 校园网自动连接（基础版）
+==================================
+只做一件事：需要登录校园网（深澜 srun 认证）时自动登录。
+
+设计原则：
+  1. 本地离线：零第三方网络请求，密码用 Windows DPAPI 加密存本机
+     （只有本机 + 本 Windows 账户可解，拷走无效）；
+  2. 零打扰：配置一次之后，计划任务静默触发 —— 登录时 / 网络接通 / 每 15 分钟兜底，
+     需要登录就登录，不需要直接退出，不弹任何窗口；
+  3. 双击 exe：没配置过 → 打开配置窗口；已配置 → 静默执行一次连通性检查。
+
+运行形态：
+  · 计划任务触发（--headless）：静默执行，需要登录就登录。
+  · 双击 exe（无参数 / --config）：打开配置窗口（主题跟随系统明暗）。
+
+数据文件（%LOCALAPPDATA%\\登录器\\）：
+  config.json   非密配置（账号、运营商后缀、门户地址、认证参数）
+  secrets.dat   密码（DPAPI 加密）
+  登录器.log    运行日志
+"""
+import base64
+import ctypes
+from ctypes import wintypes
+import hashlib
+import hmac
+import http.client
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import queue
+import time
+import urllib.parse
+import webbrowser
+import winreg
+
+import tkinter as tk
+import tkinter.font as tkfont
+from tkinter import ttk
+
+# ============ 目录与默认配置 ============
+APP_NAME = "登录器"
+APP_VERSION = "1.2.0"
+GITHUB_OWNER = "zaisleep"   # GitHub 用户名（更新检查用）
+GITHUB_REPO = "campus-net-login"
+_BASE_DIR = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
+_DATA_DIR = os.environ.get("LOGIN_DATA_DIR") or os.path.join(_BASE_DIR, "登录器")
+_LOG = os.path.join(_DATA_DIR, "登录器.log")
+_WIN_STATE = os.path.join(_DATA_DIR, "window_state.json")
+_CONFIG = os.path.join(_DATA_DIR, "config.json")
+_SECRETS = os.path.join(_DATA_DIR, "secrets.dat")
+
+PORTAL = "http://172.16.245.50"   # 默认门户地址（可在配置里改，适配其他学校）
+CHECK_URL = "http://www.msftconnecttest.com/connecttest.txt"
+_ALPHA = "LVoJPiCN2R8G90yg+hmFHuacZ1OWMnrsSTXkYpUq/3dlbfKwv6xztjI7DeBE45QA"
+
+cfg = {"username": "", "domain": "@dxwx", "portal": PORTAL,
+       "ac_id": "1", "type": "1", "client_type": "1",
+       "check_url": CHECK_URL, "check_keyword": "",
+       "prefer": "wired"}   # 网络偏好：wired=有线优先（默认），wifi=无线优先
+
+
+def log(msg: str):
+    line = time.strftime("[%Y-%m-%d %H:%M:%S] ") + msg
+    try:
+        if os.path.exists(_LOG) and os.path.getsize(_LOG) > 512 * 1024:
+            os.replace(_LOG, _LOG + ".old")
+        with open(_LOG, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+# ============ 本地加密（DPAPI） ============
+_ENTROPY = b"campus-login-local-vault-v1"
+
+
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [("cbData", ctypes.c_ulong), ("pbData", ctypes.c_void_p)]
+
+
+_CRYPT32 = ctypes.windll.crypt32
+_CRYPT32.CryptProtectData.argtypes = [
+    ctypes.POINTER(_DATA_BLOB), ctypes.c_wchar_p, ctypes.POINTER(_DATA_BLOB),
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_DATA_BLOB)]
+_CRYPT32.CryptProtectData.restype = ctypes.c_bool
+_CRYPT32.CryptUnprotectData.argtypes = [
+    ctypes.POINTER(_DATA_BLOB), ctypes.POINTER(ctypes.c_wchar_p), ctypes.POINTER(_DATA_BLOB),
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_DATA_BLOB)]
+_CRYPT32.CryptUnprotectData.restype = ctypes.c_bool
+_KERNEL32 = ctypes.windll.kernel32
+_KERNEL32.LocalFree.argtypes = [ctypes.c_void_p]
+_KERNEL32.LocalFree.restype = ctypes.c_void_p
+
+
+def _dpapi_protect(data: bytes) -> str:
+    inp = _DATA_BLOB(len(data), ctypes.cast(ctypes.create_string_buffer(data), ctypes.c_void_p))
+    ent = ctypes.create_string_buffer(_ENTROPY)
+    ent_blob = _DATA_BLOB(len(_ENTROPY), ctypes.cast(ent, ctypes.c_void_p))
+    out = _DATA_BLOB()
+    if not _CRYPT32.CryptProtectData(
+            ctypes.byref(inp), "campus-login", ctypes.byref(ent_blob),
+            None, None, 0x01, ctypes.byref(out)):
+        raise OSError("CryptProtectData failed")
+    try:
+        raw = ctypes.string_at(out.pbData, out.cbData)
+        return base64.b64encode(raw).decode("ascii")
+    finally:
+        _KERNEL32.LocalFree(out.pbData)
+
+
+def _dpapi_unprotect(enc: str) -> bytes:
+    raw = base64.b64decode(enc)
+    inp = _DATA_BLOB(len(raw), ctypes.cast(ctypes.create_string_buffer(raw), ctypes.c_void_p))
+    ent = ctypes.create_string_buffer(_ENTROPY)
+    ent_blob = _DATA_BLOB(len(_ENTROPY), ctypes.cast(ent, ctypes.c_void_p))
+    out = _DATA_BLOB()
+    if not _CRYPT32.CryptUnprotectData(
+            ctypes.byref(inp), None, ctypes.byref(ent_blob),
+            None, None, 0x01, ctypes.byref(out)):
+        raise OSError("CryptUnprotectData failed")
+    try:
+        return ctypes.string_at(out.pbData, out.cbData)
+    finally:
+        _KERNEL32.LocalFree(out.pbData)
+
+
+def _save_secrets():
+    try:
+        os.makedirs(_DATA_DIR, exist_ok=True)
+        with open(_SECRETS, "w", encoding="utf-8") as f:
+            json.dump({"v": 1, "password": _dpapi_protect(cfg["password"].encode("utf-8"))}, f)
+    except Exception:
+        pass
+
+
+_secrets_failed = False
+
+
+def _load_secrets() -> str:
+    global _secrets_failed
+    _secrets_failed = False
+    try:
+        with open(_SECRETS, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return ""
+    blob = str(data.get("password", ""))
+    if not blob:
+        return ""
+    for attempt in range(3):
+        try:
+            return _dpapi_unprotect(blob).decode("utf-8")
+        except Exception:
+            if attempt < 2:
+                time.sleep(0.5)
+    _secrets_failed = True
+    return ""
+
+
+def load_config():
+    raw = {}
+    try:
+        with open(_CONFIG, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        for k in cfg:
+            if k in raw:
+                cfg[k] = raw[k]
+    except (OSError, ValueError):
+        pass
+    if raw.get("password"):
+        try:
+            cfg["password"] = str(raw["password"])
+            _save_secrets()
+            raw.pop("password", None)
+            with open(_CONFIG, "w", encoding="utf-8") as f:
+                json.dump(raw, f, ensure_ascii=False, indent=2)
+            log("已把明文密码迁移到 DPAPI 加密库（secrets.dat）")
+        except Exception as e:
+            log("密码迁移失败，本次仍用明文：%s" % e)
+    else:
+        cfg["password"] = _load_secrets()
+    for k in ("portal", "ac_id", "type", "client_type", "check_url", "check_keyword", "domain"):
+        cfg[k] = str(cfg.get(k, "")).strip()
+    cfg["prefer"] = cfg.get("prefer", "wired")
+    if cfg["prefer"] not in ("wired", "wifi"):
+        cfg["prefer"] = "wired"
+    cfg["portal"] = cfg["portal"].rstrip("/") or PORTAL
+    cfg["check_url"] = cfg["check_url"] or CHECK_URL
+
+
+def save_config():
+    data = {k: v for k, v in cfg.items() if k != "password"}
+    try:
+        os.makedirs(_DATA_DIR, exist_ok=True)
+        with open(_CONFIG, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+
+
+# ============ 链路检测（有线优先，等网卡就绪） ============
+_VIRTUAL_HINTS = ("atrust", "sangfor", "virtual", "vmware", "hyper-v", "vethernet",
+                  "vpn", "tunnel", "tap-", "vbox", "loopback")
+
+
+class _SOCKET_ADDRESS(ctypes.Structure):
+    _fields_ = [("lpSockaddr", ctypes.c_void_p), ("iSockaddrLength", ctypes.c_int)]
+
+
+class _IP_ADAPTER_UNICAST_ADDRESS(ctypes.Structure):
+    pass
+
+
+_IP_ADAPTER_UNICAST_ADDRESS._fields_ = [
+    ("Length", ctypes.c_ulong), ("Flags", ctypes.c_ulong),
+    ("Next", ctypes.POINTER(_IP_ADAPTER_UNICAST_ADDRESS)),
+    ("Address", _SOCKET_ADDRESS), ("PrefixOrigin", ctypes.c_int),
+    ("SuffixOrigin", ctypes.c_int), ("DadState", ctypes.c_int),
+    ("ValidLifetime", ctypes.c_ulong), ("LeaseLifetime", ctypes.c_ulong),
+    ("CreationTime", ctypes.c_ulonglong)]
+
+
+class _IP_ADAPTER_ADDRESSES(ctypes.Structure):
+    pass
+
+
+_IP_ADAPTER_ADDRESSES._fields_ = [
+    ("Length", ctypes.c_ulong), ("IfIndex", ctypes.c_ulong),
+    ("Next", ctypes.POINTER(_IP_ADAPTER_ADDRESSES)),
+    ("AdapterName", ctypes.c_char_p),
+    ("FirstUnicastAddress", ctypes.POINTER(_IP_ADAPTER_UNICAST_ADDRESS)),
+    ("FirstAnycastAddress", ctypes.c_void_p), ("FirstMulticastAddress", ctypes.c_void_p),
+    ("FirstDnsServerAddress", ctypes.c_void_p), ("DnsSuffix", ctypes.c_wchar_p),
+    ("Description", ctypes.c_wchar_p), ("FriendlyName", ctypes.c_wchar_p),
+    ("PhysicalAddress", ctypes.c_ubyte * 8), ("PhysicalAddressLength", ctypes.c_ulong),
+    ("Flags", ctypes.c_ulong), ("Mtu", ctypes.c_ulong), ("IfType", ctypes.c_ulong),
+    ("OperStatus", ctypes.c_int), ("Ipv6IfIndex", ctypes.c_ulong),
+    ("ZoneIndices", ctypes.c_ulong * 16), ("FirstPrefix", ctypes.c_void_p)]
+
+
+def _link_candidates():
+    out = []
+    try:
+        size = ctypes.c_ulong(64 * 1024)
+        buf = ctypes.create_string_buffer(size.value)
+        if ctypes.windll.iphlpapi.GetAdaptersAddresses(
+                socket.AF_INET, 0x80 | 0x8 | 0x10, None,
+                ctypes.cast(buf, ctypes.POINTER(_IP_ADAPTER_ADDRESSES)),
+                ctypes.byref(size)) != 0:
+            return out
+        p = ctypes.cast(buf, ctypes.POINTER(_IP_ADAPTER_ADDRESSES))
+        while p:
+            a = p.contents
+            p = a.Next
+            if a.OperStatus != 1 or a.IfType not in (6, 71):
+                continue
+            name = ((a.FriendlyName or "") + " " + (a.Description or "")).lower()
+            if any(w in name for w in _VIRTUAL_HINTS):
+                continue
+            ip = ""
+            q = a.FirstUnicastAddress
+            while q:
+                raw = ctypes.string_at(q.contents.Address.lpSockaddr, 16)
+                if raw[0] == socket.AF_INET:
+                    cand = socket.inet_ntoa(raw[4:8])
+                    if not cand.startswith(("169.254.", "127.")):
+                        ip = cand
+                        break
+                q = q.contents.Next
+            if ip:
+                out.append(("有线" if a.IfType == 6 else "无线", ip))
+    except Exception:
+        return out
+    return out
+
+
+def wired_present():
+    """有线网卡是否插着线（只看物理连接，不看有没有 IP）"""
+    for kind, _ip in _link_candidates():
+        if kind == "有线":
+            return True
+    try:
+        size = ctypes.c_ulong(64 * 1024)
+        buf = ctypes.create_string_buffer(size.value)
+        if ctypes.windll.iphlpapi.GetAdaptersAddresses(
+                socket.AF_INET, 0x80 | 0x8 | 0x10, None,
+                ctypes.cast(buf, ctypes.POINTER(_IP_ADAPTER_ADDRESSES)),
+                ctypes.byref(size)) != 0:
+            return False
+        p = ctypes.cast(buf, ctypes.POINTER(_IP_ADAPTER_ADDRESSES))
+        while p:
+            a = p.contents
+            p = a.Next
+            if a.OperStatus == 1 and a.IfType == 6:
+                name = ((a.FriendlyName or "") + " " + (a.Description or "")).lower()
+                if not any(w in name for w in _VIRTUAL_HINTS):
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def _active_adapter_present() -> bool:
+    """是否有活动网卡（有线/无线已启用且已连接），不管是否已拿到 IP"""
+    try:
+        size = ctypes.c_ulong(64 * 1024)
+        buf = ctypes.create_string_buffer(size.value)
+        if ctypes.windll.iphlpapi.GetAdaptersAddresses(
+                socket.AF_INET, 0x80 | 0x8 | 0x10, None,
+                ctypes.cast(buf, ctypes.POINTER(_IP_ADAPTER_ADDRESSES)),
+                ctypes.byref(size)) != 0:
+            return False
+        p = ctypes.cast(buf, ctypes.POINTER(_IP_ADAPTER_ADDRESSES))
+        while p:
+            a = p.contents
+            p = a.Next
+            if a.OperStatus == 1 and a.IfType in (6, 71):
+                name = ((a.FriendlyName or "") + " " + (a.Description or "")).lower()
+                if not any(w in name for w in _VIRTUAL_HINTS):
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def pick_link():
+    """按用户偏好选择出口：有线优先（默认）或无线优先"""
+    cands = _link_candidates()
+    order = ("无线", "有线") if cfg.get("prefer") == "wifi" else ("有线", "无线")
+    for want in order:
+        for kind, ip in cands:
+            if kind == want:
+                return kind, ip
+    return "", ""
+
+
+# ============ 网络与 srun 认证协议 ============
+_BIND_IP = ""
+_LINK_DOWN_ERRNOS = {10050, 10051, 10065, 10053, 10054, 10060, 10061}
+
+
+def _is_link_down(exc: Exception) -> bool:
+    e = getattr(exc, "reason", exc)
+    return getattr(e, "errno", None) in _LINK_DOWN_ERRNOS
+
+
+def _http_fetch(url: str, timeout: float, source_ip: str = ""):
+    """GET 并跟随最多 3 次跳转，返回 (状态码, 最终地址, 文本)"""
+    src = (source_ip, 0) if source_ip else None
+    status, final_url, text = 0, url, ""
+    for _ in range(4):
+        u = urllib.parse.urlparse(url)
+        host = u.hostname or ""
+        port = u.port or (443 if u.scheme == "https" else 80)
+        cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+        conn = cls(host, port, timeout=timeout, source_address=src)
+        try:
+            path = u.path or "/"
+            if u.query:
+                path += "?" + u.query
+            conn.request("GET", path, headers={"User-Agent": "Mozilla/5.0"})
+            resp = conn.getresponse()
+            status = resp.status
+            final_url = url
+            location = resp.getheader("Location")
+            if status in (301, 302, 303, 307, 308) and location:
+                url = urllib.parse.urljoin(url, location)
+                continue
+            text = resp.read(8000).decode("utf-8", "replace")
+            return status, final_url, text
+        finally:
+            conn.close()
+    return status, final_url, text
+
+
+def http_get(url: str, timeout: float) -> str:
+    try:
+        return _http_fetch(url, timeout, _BIND_IP)[2]
+    except OSError:
+        if _BIND_IP:
+            return _http_fetch(url, timeout, "")[2]
+        raise
+
+
+def parse_jsonp(raw: str) -> dict:
+    return json.loads(raw[raw.find("(") + 1: raw.rfind(")")])
+
+
+def full_username() -> str:
+    return cfg["username"] + (cfg.get("domain") or "")
+
+
+def portal_base() -> str:
+    return cfg.get("portal") or PORTAL
+
+
+def get_challenge() -> dict:
+    user = cfg["username"] + cfg.get("domain", "")
+    url = "%s/cgi-bin/get_challenge?callback=jQuery&username=%s" % (
+        portal_base(), urllib.parse.quote(user))
+    return parse_jsonp(http_get(url, 6))
+
+
+def srun_b64(data: bytes) -> str:
+    out, i, n = [], 0, len(data)
+    while i < n:
+        b0, b1, b2 = data[i], data[i + 1] if i + 1 < n else 0, data[i + 2] if i + 2 < n else 0
+        out.append(_ALPHA[b0 >> 2])
+        out.append(_ALPHA[((b0 & 3) << 4) | (b1 >> 4)])
+        out.append(_ALPHA[((b1 & 15) << 2) | (b2 >> 6)] if i + 1 < n else "=")
+        out.append(_ALPHA[b2 & 63] if i + 2 < n else "=")
+        i += 3
+    return "".join(out)
+
+
+def to_words(data: bytes, with_len: bool):
+    v = []
+    for i in range(0, len(data), 4):
+        w = data[i]
+        if i + 1 < len(data):
+            w |= data[i + 1] << 8
+        if i + 2 < len(data):
+            w |= data[i + 2] << 16
+        if i + 3 < len(data):
+            w |= data[i + 3] << 24
+        v.append(w & 0xFFFFFFFF)
+    if with_len:
+        v.append(len(data))
+    return v
+
+
+def xxtea_encrypt(v, k):
+    n = len(v) - 1
+    z, y = v[n], v[0]
+    delta = 0x9E3779B9
+    q = 6 + 52 // (n + 1)
+    d = 0
+    for _ in range(q):
+        d = (d + delta) & 0xFFFFFFFF
+        e = (d >> 2) & 3
+        for p in range(n):
+            y = v[p + 1]
+            m = ((z >> 5) ^ ((y << 2) & 0xFFFFFFFF)) & 0xFFFFFFFF
+            m = (m + ((y >> 3) ^ ((z << 4) & 0xFFFFFFFF) ^ (d ^ y))) & 0xFFFFFFFF
+            m = (m + (k[(p & 3) ^ e] ^ z)) & 0xFFFFFFFF
+            v[p] = (v[p] + m) & 0xFFFFFFFF
+            z = v[p]
+        y = v[0]
+        m = ((z >> 5) ^ ((y << 2) & 0xFFFFFFFF)) & 0xFFFFFFFF
+        m = (m + ((y >> 3) ^ ((z << 4) & 0xFFFFFFFF) ^ (d ^ y))) & 0xFFFFFFFF
+        m = (m + (k[(n & 3) ^ e] ^ z)) & 0xFFFFFFFF
+        v[n] = (v[n] + m) & 0xFFFFFFFF
+        z = v[n]
+    return v
+
+
+def build_info(username_full: str, password: str, ip: str, acid: str, challenge: str) -> str:
+    info_json = json.dumps({"username": username_full, "password": password, "ip": ip,
+                            "acid": acid, "enc_ver": "srun_bx1"}, separators=(",", ":"))
+    v = to_words(info_json.encode("utf-8"), True)
+    k = to_words(challenge.encode("utf-8"), False)
+    while len(k) < 4:
+        k.append(0)  # XXTEA 要求 4-word 密钥，不足补零（防短 token 越界）
+    enc = xxtea_encrypt(v, k)
+    raw = b"".join((w & 0xFFFFFFFF).to_bytes(4, "little") for w in enc)
+    return "{SRBX1}" + srun_b64(raw)
+
+
+def _same_host(h1: str, h2: str) -> bool:
+    return bool(h1 and h2) and (
+        h1 == h2 or h1.endswith("." + h2) or h2.endswith("." + h1))
+
+
+def is_online() -> bool:
+    url = cfg.get("check_url") or CHECK_URL
+    try:
+        status, final_url, raw = _http_fetch(url, 3.0, _BIND_IP)
+    except Exception:
+        if not _BIND_IP:
+            return False
+        try:
+            status, final_url, raw = _http_fetch(url, 3.0, "")
+        except Exception:
+            return False
+    data = raw.lower()
+    if status not in (200, 204):
+        return False
+    h1 = (urllib.parse.urlparse(url).hostname or "").lower()
+    h2 = (urllib.parse.urlparse(final_url).hostname or "").lower()
+    same_host = _same_host(h1, h2)
+    kw = (cfg.get("check_keyword") or "").strip().lower()
+    if kw:
+        return same_host and kw in data
+    if status == 204:
+        return same_host
+    captive_markers = ("srun_portal", "srun_bx1", "ac_id", "get_challenge",
+                       "challenge", "认证", "登录", "上网认证", "拨号",
+                       "portal", "校园网", "请登录", "上网登录")
+    if any(m in data for m in captive_markers):
+        return False
+    if h1.endswith("baidu.com"):
+        if "baidu" not in data and "百度" not in data:
+            return False
+    elif h1.endswith("msftconnecttest.com"):
+        if "microsoft connect test" not in data:
+            return False
+    return len(data) >= 8 and same_host
+
+
+def _ver_tuple(v: str):
+    """版本号转元组：'v1.2.0' / '1.2.0' → (1, 2, 0)，非数字段忽略"""
+    try:
+        parts = [int(x) for x in re.split(r"[^0-9]+", str(v).strip()) if x]
+        return tuple((parts + [0, 0, 0])[:3])
+    except Exception:
+        return (0, 0, 0)
+
+
+def check_latest(owner: str, repo: str, timeout: float = 8.0):
+    """查询 GitHub 最新 Release，返回 {tag, name, body, url}；失败返回 None。
+
+    仅用户主动点击「检查更新」时调用（走 api.github.com），与登录主流程无关。
+    """
+    if not owner:
+        return None
+    try:
+        conn = http.client.HTTPSConnection("api.github.com", timeout=timeout)
+        try:
+            conn.request("GET", "/repos/%s/%s/releases/latest" % (owner, repo),
+                         headers={"User-Agent": "CampusLogin/%s" % APP_VERSION,
+                                  "Accept": "application/vnd.github+json"})
+            resp = conn.getresponse()
+            if resp.status != 200:
+                return None
+            data = json.loads(resp.read(20000).decode("utf-8", "replace"))
+        finally:
+            conn.close()
+        return {"tag": str(data.get("tag_name", "")),
+                "name": str(data.get("name", "")),
+                "body": str(data.get("body", "")),
+                "url": str(data.get("html_url", ""))}
+    except Exception:
+        return None
+
+
+def login() -> bool:
+    try:
+        ch = get_challenge()
+        token = ch["challenge"]
+        ip = ch.get("client_ip") or ch.get("online_ip") or ""
+        if not ip or not token:
+            return False
+        username_full = full_username()
+        acid = str(cfg.get("ac_id", "1"))
+        hmd5 = hmac.new(token.encode("utf-8"), cfg["password"].encode("utf-8"), hashlib.md5).hexdigest()
+        info = build_info(username_full, cfg["password"], ip, acid, token)
+        s = token + username_full + token + hmd5 + token + str(cfg.get("type", "1")) + token + ip \
+            + token + "200" + token + str(cfg.get("client_type", "1")) + token + info
+        chksum = hashlib.sha1(s.encode("utf-8")).hexdigest()
+        params = {
+            "action": "login", "username": username_full, "password": "{MD5}" + hmd5,
+            "os": "Windows 10", "name": "Windows", "nas_ip": "", "double_stack": "0",
+            "chksum": chksum, "info": info, "ac_id": acid, "ip": ip,
+            "n": "200", "type": str(cfg.get("type", "1")),
+            "client_type": str(cfg.get("client_type", "1")),
+            "captchaId": "", "captchaVal": "", "mac": "", "callback": "jQuery",
+        }
+        url = portal_base() + "/cgi-bin/srun_portal?" + urllib.parse.urlencode(params)
+        res = parse_jsonp(http_get(url, 8))
+        if res.get("error") == "ok":
+            if res.get("suc_msg") == "ip_already_online_error":
+                log("已在线，无需重复登录（IP: %s）" % ip)
+            else:
+                log("登录成功（%s）" % res.get("suc_msg", "login_ok"))
+            return True
+        log("登录失败：%s" % (res.get("error_msg") or res.get("error")))
+        return False
+    except Exception as e:
+        if _is_link_down(e):
+            log("登录失败：本地链路不可达")
+        else:
+            log("登录失败：%s" % e)
+        return False
+
+
+# ============ 系统优化（网卡节能关闭，提权执行） ============
+_SYSOPT_MARK = os.path.join(_DATA_DIR, "system_tweaks.json")
+
+
+def run_sysopt() -> str:
+    """一键优化：关闭网卡省电、无线适配器省电、PCIe 节能（需管理员权限）。
+    返回结果文案。"""
+    import subprocess
+    done = []
+
+    def sh(cmd):
+        try:
+            r = subprocess.run(cmd, capture_output=True, timeout=30, shell=True)
+            return r.returncode == 0
+        except Exception:
+            return False
+
+    # 1) 所有网络适配器：不允许计算机关闭此设备以节约电源（PnPCapabilities=24）
+    try:
+        base = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}"
+        n = 0
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as k:
+            i = 0
+            while True:
+                try:
+                    sub_name = winreg.EnumKey(k, i)
+                except OSError:
+                    break
+                i += 1
+                try:
+                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base + "\\" + sub_name,
+                                        0, winreg.KEY_SET_VALUE) as sk:
+                        winreg.SetValueEx(sk, "PnPCapabilities", 0, winreg.REG_DWORD, 24)
+                        n += 1
+                except OSError:
+                    pass
+        if n:
+            done.append("网卡节能已关闭（%d 个适配器）" % n)
+    except OSError:
+        pass
+
+    # 2) 无线适配器省电模式 → 最高性能（AC 与 DC）
+    for mode in ("setacvalueindex", "setdcvalueindex"):
+        if sh('powercfg /%s scheme_current 19cbb8fa-5279-450e-9fac-8a3d5fedd0c1 '
+              '12bbebe6-58d6-4636-95bb-3217ef867c1a 0' % mode):
+            done.append("无线省电已关闭")
+            break
+    sh("powercfg /setactive scheme_current")
+
+    # 3) PCIe 链路状态电源管理 → 关闭（AC 与 DC）
+    for mode in ("setacvalueindex", "setdcvalueindex"):
+        if sh('powercfg /%s scheme_current 501a4d13-42af-4429-9fd1-a8218c268e20 '
+              'ee12f906-d277-404b-b6da-e5fa1a576576 0' % mode):
+            done.append("PCIe 节能已关闭")
+            break
+    sh("powercfg /setactive scheme_current")
+
+    try:
+        os.makedirs(_DATA_DIR, exist_ok=True)
+        with open(_SYSOPT_MARK, "w", encoding="utf-8") as f:
+            json.dump({"done_at": time.strftime("%Y-%m-%d %H:%M:%S"), "items": done}, f,
+                      ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+    return "；".join(done) if done else "未发现可优化项（可能已优化过）"
+
+
+def sysopt_done() -> bool:
+    return os.path.exists(_SYSOPT_MARK)
+
+
+def request_sysopt():
+    """以管理员权限自拉起执行系统优化（弹一次 UAC）。"""
+    try:
+        if getattr(sys, "frozen", False):
+            exe = '"%s"' % os.path.abspath(sys.executable)
+            args = "--sysopt"
+        else:
+            # 源码模式：拉起 python.exe 并把脚本路径作为参数，避免误用文件关联打开 .py
+            exe = '"%s"' % sys.executable
+            args = '"%s" --sysopt' % os.path.abspath(__file__)
+        ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, args, None, 1)
+        return True
+    except Exception:
+        return False
+
+
+# ============ 主流程：需要登录时出手，不需要则退 ============
+LINK_WAIT = 30     # 网卡在途（拿地址中）时的最长等待（秒）
+NO_LINK_GIVEUP = 6  # 无任何活动网卡时快速放弃的观察窗口（秒）
+
+
+def _wait_link(prefer_wifi: bool):
+    """等待出口就绪，返回 (kind, ip)。
+    无任何活动网卡：观察 6 秒就放弃；网卡在途（DHCP 慢）：等满 30 秒后再给 30 秒。"""
+    no_adapter_since = None
+    deadline = time.time() + LINK_WAIT
+    while time.time() < deadline:
+        kind, ip = pick_link()
+        if kind == "有线":
+            return kind, ip
+        if kind == "无线":
+            # 有线优先模式且有线还插着：多半是刚插线/刚开机，等它拿地址，别急着用无线登录顶掉有线会话
+            if (not prefer_wifi) and wired_present() and (deadline - time.time()) > 5:
+                time.sleep(1)
+                continue
+            return kind, ip
+        if _active_adapter_present():
+            no_adapter_since = None
+        elif no_adapter_since is None:
+            no_adapter_since = time.time()
+        elif time.time() - no_adapter_since >= NO_LINK_GIVEUP:
+            return "", ""
+        time.sleep(1)
+    # 30 秒还没拿到 IP，但网卡仍在途（慢 DHCP）：再宽限一轮
+    if _active_adapter_present():
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            kind, ip = pick_link()
+            if kind:
+                return kind, ip
+            time.sleep(1)
+    return "", ""
+
+
+def needs_login() -> bool:
+    """「需要登录吗」判定：外网探测失败（断网 / 被认证页劫持 / 会话被踢）即需要登录。"""
+    return not is_online()
+
+
+def ensure_online() -> str:
+    """确保当前在线，返回本次结果文案。"""
+    global _BIND_IP
+    prefer_wifi = cfg.get("prefer") == "wifi"
+    kind, ip = _wait_link(prefer_wifi)
+    if not kind:
+        log("无可用出口（未连接有线/无线），等待下次触发")
+        return "未检测到可用网卡（有线/无线），请检查连接后重试"
+    _BIND_IP = ip
+    if not needs_login():
+        log("已在线，无需登录（%s %s）" % (kind, ip))
+        return "已在线，无需登录（%s %s）" % (kind, ip)
+    for attempt in range(3):
+        if not needs_login():
+            log("已在线，无需登录（%s %s）" % (kind, ip))
+            return "已在线，无需登录（%s %s）" % (kind, ip)
+        if login():
+            # 认证已通过，多试探几轮确认外网真通（每 2 秒一次，最多 3 轮）
+            for _ in range(3):
+                time.sleep(2)
+                if not needs_login():
+                    log("登录成功，外网已连通（%s %s）" % (kind, ip))
+                    return "登录成功，外网已连通（%s %s）" % (kind, ip)
+            log("登录通过但外网未连通，稍后重试")
+        time.sleep(4 * (attempt + 1))
+    log("多次登录未成功，等待下次触发（%s %s）" % (kind, ip))
+    return "多次登录未成功，请检查账号密码与认证参数（详见日志）"
+
+
+# ============ Windows 右下角系统通知（Shell_NotifyIcon 气泡，无 GUI 依赖） ============
+_NIF_MESSAGE, _NIF_INFO = 0x1, 0x10
+_NIM_ADD, _NIM_MODIFY, _NIM_DELETE = 0x0, 0x1, 0x2
+_NIIF_INFO, _NIIF_ERROR = 0x1, 0x3
+_HWND_MESSAGE = -3
+_TOAST_WNDPROC = None  # 回调必须全局保活，防止被 GC 后窗口回调失效
+
+
+class _NOTIFYICONDATA(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("hWnd", wintypes.HWND),
+        ("uID", wintypes.UINT),
+        ("uFlags", wintypes.UINT),
+        ("uCallbackMessage", wintypes.UINT),
+        ("hIcon", wintypes.HICON),
+        ("szTip", ctypes.c_wchar * 128),
+        ("dwState", wintypes.DWORD),
+        ("dwStateMask", wintypes.DWORD),
+        ("szInfo", ctypes.c_wchar * 256),
+        ("uTimeout", wintypes.UINT),
+        ("szInfoTitle", ctypes.c_wchar * 64),
+        ("dwInfoFlags", wintypes.DWORD),
+        ("guidItem", ctypes.c_ubyte * 16),
+        ("hBalloonIcon", wintypes.HICON),
+    ]
+
+
+class _WNDCLASS(ctypes.Structure):
+    _fields_ = [
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", ctypes.c_void_p),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HICON),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HBRUSH),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+    ]
+
+
+def notify(title, msg, kind="info"):
+    """右下角系统通知（Win10/11 官方 toast 通道，气泡方案兜底）。
+
+    仅后台自动连接场景调用；接口异常或无交互桌面时静默忽略，不影响登录主流程。
+    """
+    try:
+        ensure_aumid()
+        if not _toast_ps(title, msg):
+            _toast(title, msg, _NIIF_ERROR if kind == "error" else _NIIF_INFO)
+    except Exception:
+        pass
+
+
+_AUMID = "登录器.CampusLogin"
+
+
+def _exe_path():
+    return os.path.abspath(sys.argv[0] if getattr(sys, "frozen", False) else __file__)
+
+
+def ensure_aumid():
+    """注册 AppUserModelID：无身份的程序在 Win10/11 上发 toast 会被系统丢弃。
+
+    写入 HKCU，无需管理员权限；重复调用幂等。
+    """
+    try:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER,
+                              r"Software\Classes\AppUserModelId\%s" % _AUMID) as k:
+            winreg.SetValueEx(k, "DisplayName", 0, winreg.REG_SZ, "校园网自动登录器")
+            # IconUri 指向 exe 自身（系统会提取 exe 图标；打包后始终有效）
+            winreg.SetValueEx(k, "IconUri", 0, winreg.REG_SZ,
+                              "file:///" + _exe_path().replace("\\", "/"))
+    except Exception:
+        pass
+
+
+def _toast_ps(title, msg):
+    """经 PowerShell WinRT 发 toast（Windows 通知中心的官方通道）。
+
+    返回 True 表示已成功投递；失败返回 False 由气泡方案兜底。
+    """
+    def esc(s):
+        return str(s).replace("'", "''").replace("\r", " ").replace("\n", " ")
+
+    script = (
+        "$ErrorActionPreference='Stop';"
+        "[Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime]|Out-Null;"
+        "$tpl=[Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent("
+        "[Windows.UI.Notifications.ToastTemplateType]::ToastText02);"
+        "$xs=$tpl.GetElementsByTagName('text');"
+        "$xs.Item(0).AppendChild($tpl.CreateTextNode('%s'))|Out-Null;" % esc(title)
+        + "$xs.Item(1).AppendChild($tpl.CreateTextNode('%s'))|Out-Null;" % esc(msg)
+        + "$doc=New-Object Windows.Data.Xml.Dom.XmlDocument;"
+        "$doc.LoadXml($tpl.GetXml());"
+        "$tn=New-Object Windows.UI.Notifications.ToastNotification($doc);"
+        "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('%s').Show($tn);" % _AUMID
+    )
+    b64 = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    try:
+        r = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+             "-EncodedCommand", b64],
+            creationflags=0x08000000,  # CREATE_NO_WINDOW，避免黑框闪现
+            timeout=15,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _toast(title, msg, icon):
+    global _TOAST_WNDPROC
+    user32 = ctypes.windll.user32
+    shell32 = ctypes.windll.shell32
+    kernel32 = ctypes.windll.kernel32
+    # WPARAM/LPARAM 不解释内容，用 c_void_p 避免无符号大值溢出报错
+    wndproc = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT,
+                                 ctypes.c_void_p, ctypes.c_void_p)
+    # 同样固定 DefWindowProcW 的签名，否则默认按 32 位 int 转换会溢出
+    user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT,
+                                      ctypes.c_void_p, ctypes.c_void_p]
+    user32.DefWindowProcW.restype = ctypes.c_ssize_t
+    cls = "LoginToastHost"
+    hinst = kernel32.GetModuleHandleW(None)
+    wc = _WNDCLASS()
+    _TOAST_WNDPROC = wndproc(user32.DefWindowProcW)
+    wc.lpfnWndProc = ctypes.cast(_TOAST_WNDPROC, ctypes.c_void_p)
+    wc.hInstance = hinst
+    wc.lpszClassName = cls
+    if not user32.RegisterClassW(ctypes.byref(wc)):
+        return  # 类已存在或注册失败，放弃本次通知
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+    ]
+    hwnd = user32.CreateWindowExW(0, cls, cls, 0, 0, 0, 0, 0,
+                                  _HWND_MESSAGE, None, hinst, None)
+    if not hwnd:
+        return
+    nid = _NOTIFYICONDATA()
+    nid.cbSize = ctypes.sizeof(_NOTIFYICONDATA)
+    nid.hWnd = hwnd
+    nid.uID = 1
+    nid.uFlags = _NIF_MESSAGE
+    nid.uCallbackMessage = 0x400 + 1
+    if not shell32.Shell_NotifyIconW(_NIM_ADD, ctypes.byref(nid)):
+        user32.DestroyWindow(hwnd)
+        return
+    nid.uFlags = _NIF_INFO
+    nid.szInfo = msg[:255]
+    nid.szInfoTitle = title[:63]
+    nid.dwInfoFlags = icon
+    shell32.Shell_NotifyIconW(_NIM_MODIFY, ctypes.byref(nid))
+    # 消息泵保持约 9 秒，让通知完整展示后清理图标
+    msg = wintypes.MSG()
+    deadline = time.time() + 9
+    while time.time() < deadline:
+        while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+        time.sleep(0.05)
+    shell32.Shell_NotifyIconW(_NIM_DELETE, ctypes.byref(nid))
+    user32.DestroyWindow(hwnd)
+
+
+# ============ 配置窗口（简洁卡片式，跟随系统明暗主题） ============
+FONT = "Microsoft YaHei UI"
+
+_PALETTES = {
+    "dark": {
+        "bg": "#121318", "side": "#17181F", "side_act": "#1F212B",
+        "inp": "#20222C", "inp_f": "#262936",
+        "line": "#2A2D38", "txt": "#F0F1F5", "muted": "#8B90A0", "dim": "#5A5F6E",
+        "acc": "#3D8BFD", "acc_d": "#2F6FE0", "acc_p": "#275FC4", "acc_fg": "#FFFFFF",
+        "btn": "#20222C", "btn_f": "#2A2D38", "btn_p": "#24262F", "btn_txt": "#E8EAF0",
+        "ok": "#35C98B", "err": "#F06464",
+    },
+    "light": {
+        "bg": "#F4F4F8", "side": "#ECECF4", "side_act": "#E1E1EE",
+        "inp": "#F1F1F6", "inp_f": "#E7E7F0",
+        "line": "#E5E5EC", "txt": "#101014", "muted": "#74747E", "dim": "#A9A9B4",
+        "acc": "#2C5CE6", "acc_d": "#2449BE", "acc_p": "#1F3FA8", "acc_fg": "#FFFFFF",
+        "btn": "#E9E9F1", "btn_f": "#DDDDE8", "btn_p": "#D3D3E0", "btn_txt": "#101014",
+        "ok": "#1E9D6B", "err": "#D64545",
+    },
+}
+
+
+def system_theme() -> str:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as k:
+            v, _ = winreg.QueryValueEx(k, "AppsUseLightTheme")
+        return "light" if v else "dark"
+    except OSError:
+        return "dark"
+
+
+_THEME = os.environ.get("LOGIN_UI_THEME") or system_theme()
+if _THEME not in _PALETTES:
+    _THEME = "dark"
+P = _PALETTES[_THEME]
+
+# 运营商中文显示 ↔ 深澜协议值（取自学校门户登录页真实选项）
+_DOMAIN_TO_CN = {"@dxwx": "电信", "@lt": "联通", "@yd": "移动无线",
+                 "@ydyx": "移动有线", "@stu": "学生", "@tch": "教师"}
+_CN_TO_DOMAIN = {"电信": "@dxwx", "联通": "@lt", "移动无线": "@yd",
+                 "移动有线": "@ydyx", "学生": "@stu", "教师": "@tch"}
+
+
+def enable_dpi_awareness():
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def _set_titlebar_dark(root, dark: bool):
+    try:
+        hwnd = ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id()
+        v = ctypes.c_int(1 if dark else 0)
+        for attr in (20, 19):
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, attr, ctypes.byref(v), ctypes.sizeof(v))
+    except Exception:
+        pass
+
+
+def _hex_mix(c1, c2, t):
+    a = tuple(int(c1[i:i + 2], 16) for i in (1, 3, 5))
+    b = tuple(int(c2[i:i + 2], 16) for i in (1, 3, 5))
+    return "#%02X%02X%02X" % tuple(round(x + (y - x) * t) for x, y in zip(a, b))
+
+
+def _round_rect(cv, x1, y1, x2, y2, r, **kw):
+    """在 Canvas 上画圆角矩形（arc + rectangle 组合）"""
+    cv.create_arc(x1, y1, x1 + 2 * r, y1 + 2 * r, start=90, extent=90, outline="",
+                  fill=kw.get("fill", P["inp"]))
+    cv.create_arc(x2 - 2 * r, y1, x2, y1 + 2 * r, start=0, extent=90, outline="",
+                  fill=kw.get("fill", P["inp"]))
+    cv.create_arc(x2 - 2 * r, y2 - 2 * r, x2, y2, start=270, extent=90, outline="",
+                  fill=kw.get("fill", P["inp"]))
+    cv.create_arc(x1, y2 - 2 * r, x1 + 2 * r, y2, start=180, extent=90, outline="",
+                  fill=kw.get("fill", P["inp"]))
+    cv.create_rectangle(x1 + r, y1, x2 - r, y2, fill=kw.get("fill", P["inp"]), outline="")
+    cv.create_rectangle(x1, y1 + r, x2, y2 - r, fill=kw.get("fill", P["inp"]), outline="")
+
+
+class _RoundedCard(tk.Canvas):
+    """圆角矩形数据卡片：小灰标题 + 白色粗体数值"""
+
+    def __init__(self, parent, title, var, height=58):
+        super().__init__(parent, width=1, height=height, bg=P["bg"], highlightthickness=0, bd=0)
+        self._title, self._var, self._h = title, var, height
+        var.trace_add("write", lambda *_: self._draw())
+        self.bind("<Configure>", lambda _e: self._draw())
+        self._draw()
+
+    def _draw(self, *_):
+        w = self.winfo_width()
+        if w <= 4:
+            return
+        self.delete("all")
+        _round_rect(self, 1, 1, w - 1, self._h - 1, 10, fill=P["inp"])
+        self.create_text(14, 17, text=self._title, fill=P["muted"], font=(FONT, 8), anchor="w")
+        self.create_text(14, 38, text=self._var.get(), fill=P["txt"], font=(FONT, 10, "bold"), anchor="w")
+
+
+class _RNav(tk.Canvas):
+    """圆角矩形导航项：选中蓝竖条 + 高亮底，hover 微亮"""
+
+    def __init__(self, parent, text, cmd, height=36):
+        super().__init__(parent, height=height, bg=P["side"], highlightthickness=0, bd=0)
+        self._text, self._cmd, self._h = text, cmd, height
+        self.active = False
+        self._hover = False
+        self.bind("<Button-1>", lambda _e: cmd())
+        self.bind("<Enter>", self._enter)
+        self.bind("<Leave>", self._leave)
+        self.bind("<Configure>", lambda _e: self._draw())
+        self._draw()
+
+    def _enter(self, _e):
+        self._hover = True
+        self._draw()
+
+    def _leave(self, _e):
+        self._hover = False
+        self._draw()
+
+    def set_active(self, on):
+        self.active = on
+        self._draw()
+
+    def _draw(self, *_):
+        w = self.winfo_width()
+        if w <= 4:
+            return
+        self.delete("all")
+        if self.active or self._hover:
+            _round_rect(self, 0, 0, w, self._h, 9, fill=P["side_act"])
+        if self.active:
+            # 左侧圆角蓝色竖条
+            _round_rect(self, 7, 10, 11, self._h - 10, 2, fill=P["acc"])
+        color = P["txt"] if (self.active or self._hover) else P["muted"]
+        self.create_text(24 if not self.active else 20, self._h / 2, text=self._text,
+                         fill=color, font=(FONT, 10, "bold") if self.active else (FONT, 10),
+                         anchor="w")
+
+
+class _GlassScrollbar(tk.Canvas):
+    """磨砂玻璃滚动条（全局统一）：透明轨道 + 半透明白色圆角胶囊 thumb。
+
+    仿 Win11 亚克力质感：thumb 用前景色与轨道色按透明度混合，hover/拖动逐级变亮，
+    内容无需滚动时自动隐藏。"""
+
+    def __init__(self, parent, command, width=10):
+        super().__init__(parent, width=width, bg=P["inp"], highlightthickness=0, bd=0)
+        self.command = command
+        self._first, self._last = 0.0, 1.0
+        self._hover = self._drag = self._idle = False
+        self._drag_off = 0
+        self._idle_job = None
+        self.bind("<Configure>", lambda _e: self._draw())
+        self.bind("<Enter>", self._enter)
+        self.bind("<Leave>", self._leave)
+        self.bind("<Button-1>", self._press)
+        self.bind("<B1-Motion>", self._motion)
+        self.bind("<ButtonRelease-1>", self._release)
+        self._draw()
+
+    def _enter(self, _e):
+        self._hover = True
+        self._wake()
+        self._draw()
+
+    def _leave(self, _e):
+        self._hover = False
+        self._drag = False
+        self._arm_idle()
+        self._draw()
+
+    def _wake(self):
+        """滚动条活动时恢复高亮，并重置淡隐计时"""
+        self._idle = False
+        self._arm_idle()
+
+    def _arm_idle(self):
+        # 闲置 1.8 秒后 thumb 变淡（微信式 overlay 滚动条）
+        try:
+            if self._idle_job:
+                self.after_cancel(self._idle_job)
+        except Exception:
+            pass
+        self._idle_job = self.after(1800, self._fade)
+
+    def _fade(self):
+        try:
+            if not self.winfo_exists():
+                return
+        except Exception:
+            return
+        self._idle = True
+        self._draw()
+
+    def _release(self, _e):
+        self._drag = False
+        self._draw()
+
+    def set(self, first, last):
+        self._first, self._last = max(0.0, float(first)), min(1.0, float(last))
+        self._wake()
+        self._draw()
+
+    def _thumb_range(self):
+        h = self.winfo_height()
+        y0 = int(self._first * h)
+        y1 = int(self._last * h)
+        if y1 - y0 < 28:
+            mid = (y0 + y1) / 2
+            y0, y1 = int(mid - 14), int(mid + 14)
+        return y0, y1
+
+    def _thumb_color(self):
+        # 磨砂玻璃：白色按透明度叠加在轨道色上（拖动 52% → hover 40% → 常态 28% → 闲置 14%）
+        base = tuple(int(P["inp"][i:i + 2], 16) for i in (1, 3, 5))
+        if self._drag:
+            t = 0.52
+        elif self._hover:
+            t = 0.40
+        elif self._idle:
+            t = 0.14
+        else:
+            t = 0.28
+        col = tuple(round(c + (255 - c) * t) for c in base)
+        return "#%02X%02X%02X" % col
+
+    def _draw(self, *_):
+        self.delete("all")
+        w, h = self.winfo_width(), self.winfo_height()
+        if w <= 2 or self._last - self._first >= 0.999:
+            return
+        y0, y1 = self._thumb_range()
+        if y1 - y0 < 10:
+            return
+        _round_rect(self, 1, y0, w - 1, y1, max(3, w / 2 - 1), fill=self._thumb_color())
+
+    def _press(self, e):
+        self._wake()
+        y0, y1 = self._thumb_range()
+        if y0 <= e.y <= y1:
+            self._drag = True
+            self._drag_off = e.y - y0
+            self._draw()
+        elif e.y < y0:
+            self.command("scroll", -1, "pages")
+        else:
+            self.command("scroll", 1, "pages")
+
+    def _motion(self, e):
+        if not self._drag:
+            return
+        h = self.winfo_height()
+        y0, y1 = self._thumb_range()
+        th = y1 - y0
+        frac = (e.y - self._drag_off) / max(1.0, h - th)
+        self.command("moveto", max(0.0, min(1.0, frac)))
+
+
+class _RoundBtn(tk.Canvas):
+    """Canvas 自绘圆角按钮：hover 变色、按下变深、点击执行命令（QQ 按钮三段反馈）"""
+
+    def __init__(self, parent, text, cmd, primary=False, width=110, height=34):
+        super().__init__(parent, width=width, height=height, bg=P["bg"],
+                         highlightthickness=0, bd=0)
+        self._text, self._cmd = text, cmd
+        self._bw, self._bh = width, height
+        self.fill = P["acc"] if primary else P["btn"]
+        self.hover = P["acc_d"] if primary else P["btn_f"]
+        self.press = P["acc_p"] if primary else P["btn_p"]
+        self.fg = P["acc_fg"] if primary else P["btn_txt"]
+        self._hover = False
+        self.bind("<Button-1>", lambda _e: cmd())
+        self.bind("<Enter>", self._enter)
+        self.bind("<Leave>", self._leave)
+        # 注意：<Button-1> 与 <ButtonPress-1> 是同一事件，必须 add="+" 追加，
+        # 否则按下态绑定会覆盖上面的点击命令
+        self.bind("<ButtonPress-1>", self._press, add="+")
+        self.bind("<ButtonRelease-1>", self._release)
+        self._draw(self.fill)
+
+    def _enter(self, _e):
+        self._hover = True
+        self._draw(self.hover)
+
+    def _leave(self, _e):
+        self._hover = False
+        self._draw(self.fill)
+
+    def _press(self, _e):
+        self._draw(self.press)
+
+    def _release(self, _e):
+        self._draw(self.hover if self._hover else self.fill)
+
+    def set_text(self, text):
+        self._text = text
+        self._draw(self.hover if self._hover else self.fill)
+
+    def _draw(self, fill):
+        self.delete("all")
+        w, h, r = self._bw, self._bh, 12
+        self.create_arc(0, 0, 2 * r, 2 * r, start=90, extent=90, fill=fill, outline="")
+        self.create_arc(w - 2 * r, 0, w, 2 * r, start=0, extent=90, fill=fill, outline="")
+        self.create_arc(w - 2 * r, h - 2 * r, w, h, start=270, extent=90, fill=fill, outline="")
+        self.create_arc(0, h - 2 * r, 2 * r, h, start=180, extent=90, fill=fill, outline="")
+        self.create_rectangle(r, 0, w - r, h, fill=fill, outline="")
+        self.create_rectangle(0, r, w, h - r, fill=fill, outline="")
+        self.create_text(w / 2, h / 2, text=self._text, fill=self.fg,
+                         font=(FONT, 10, "bold"))
+
+
+def _apply_round_corner(root):
+    """Win11 大圆角窗口（DWM 属性，系统级圆角 + 阴影）"""
+    if sys.getwindowsversion().build < 22000:
+        return
+    try:
+        hwnd = int(root.wm_frame(), 16)
+        # DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2
+        pref = ctypes.c_int(2)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(pref), ctypes.sizeof(pref))
+    except Exception:
+        pass
+
+
+def _blend_hex(c1, c2, t):
+    a = tuple(int(c1[i:i + 2], 16) for i in (1, 3, 5))
+    b = tuple(int(c2[i:i + 2], 16) for i in (1, 3, 5))
+    return "#%02X%02X%02X" % tuple(round(x + (y - x) * t) for x, y in zip(a, b))
+
+
+def _load_win_state():
+    """读取记忆的窗口尺寸/位置（用户拖拽过的），返回 (w, h, x, y)，无记录时对应项为 0/None"""
+    try:
+        with open(_WIN_STATE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return (int(d.get("w", 0)), int(d.get("h", 0)),
+                d.get("x"), d.get("y"))
+    except Exception:
+        return 0, 0, None, None
+
+
+class _ConfigUI:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        root.title(APP_NAME + " · 校园网自动连接")
+        root.configure(bg=P["bg"])
+        # Tk 8.6 的 geometry 按 96dpi 单位换算，DPI 感知进程在高分屏下窗口会缩小：
+        # 用 tk scaling 反向补偿（缩放比例 = scaling × 0.75）
+        self._scale = float(root.tk.call("tk", "scaling"))
+        # 窗口尺寸记忆：优先用上次用户拖拽的尺寸，超屏/过小时回退默认
+        self._user_w = self._user_h = None
+        self._auto_w = self._auto_h = 0
+        saved_w, saved_h, saved_x, saved_y = _load_win_state()
+        min_w = int(480 * self._scale * 0.75)
+        min_h = int(410 * self._scale * 0.75)
+        if (min_w <= saved_w <= root.winfo_screenwidth()
+                and min_h <= saved_h <= root.winfo_screenheight()):
+            self._geom_abs(saved_w, saved_h)
+        else:
+            self._geom(560, 440)
+        # 位置记忆：与当前屏幕有可见交叠才恢复，否则居中（防显示器变化后窗口跑到屏幕外）
+        # 注意：窗口映射前 Windows 会忽略位置请求，需等窗口显示后再设置
+        if (saved_x is not None and saved_y is not None
+                and saved_x < root.winfo_screenwidth() - 80
+                and saved_y < root.winfo_screenheight() - 60
+                and saved_x + self._auto_w > 80 and saved_y + self._auto_h > 60):
+            root.after(50, lambda: root.geometry("+%d+%d" % (saved_x, saved_y)))
+        else:
+            self._center()
+        root.resizable(True, True)
+        root.minsize(min_w, min_h)
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
+        root.bind("<Configure>", self._on_resize)
+        _set_titlebar_dark(root, _THEME == "dark")
+
+        self.status_var = tk.StringVar(value="")
+        self._build()
+        self.root.after(50, lambda: _apply_round_corner(self.root))
+
+    def _center(self):
+        """窗口打开时屏幕居中偏上（QQ/微信登录窗的默认位置习惯）"""
+        self.root.update_idletasks()
+        w, h = self.root.winfo_width(), self.root.winfo_height()
+        x = max(0, (self.root.winfo_screenwidth() - w) // 2)
+        y = max(0, (self.root.winfo_screenheight() - h) // 3)
+        self.root.geometry("%dx%d+%d+%d" % (w, h, x, y))
+
+    def _draw_hero(self, *_):
+        """内容区顶部朦胧渐变（纯渐变，无斑点）"""
+        w = self.hero.winfo_width()
+        if w <= 4:
+            return
+        self.hero.delete("hero")
+        h = 80
+        for y in range(0, h, 2):
+            self.hero.create_line(0, y, w, y, fill=_blend_hex("#20263C", "#121318", y / h),
+                                  tags="hero")
+        self.hero.create_text(22, h - 35, text=self._page_title, anchor="w", fill=P["txt"],
+                              font=(FONT, 13, "bold"), tags="hero")
+
+    def _draw_side_glow(self, *_):
+        w = self.side_glow.winfo_width()
+        if w <= 2:
+            return
+        self.side_glow.delete("all")
+        for y in range(0, 80, 2):
+            self.side_glow.create_line(0, y, w, y, fill=_blend_hex("#1C1F33", "#17181F", y / 80))
+
+    def _geom(self, w, h):
+        self._geom_abs(int(w * self._scale * 0.75), int(h * self._scale * 0.75))
+
+    def _geom_abs(self, w, h):
+        self._auto_w, self._auto_h = w, h
+        self.root.geometry("%dx%d" % (w, h))
+
+    def _on_resize(self, ev):
+        """窗口尺寸变化：只有用户手动拖拽的才记为偏好（程序自动调整的不记）"""
+        if ev.widget is not self.root:
+            return
+        if (ev.width, ev.height) != (self._auto_w, self._auto_h):
+            self._user_w, self._user_h = ev.width, ev.height
+
+    def _on_close(self):
+        """关闭前保存用户拖拽过的窗口尺寸与位置"""
+        try:
+            if getattr(self, "_poll_job", None):
+                self.root.after_cancel(self._poll_job)
+        except Exception:
+            pass
+        if self._user_w and self._user_h:
+            try:
+                os.makedirs(_DATA_DIR, exist_ok=True)
+                with open(_WIN_STATE, "w", encoding="utf-8") as f:
+                    json.dump({"w": self._user_w, "h": self._user_h,
+                               "x": self.root.winfo_x(), "y": self.root.winfo_y()}, f)
+            except OSError:
+                pass
+        self.root.destroy()
+
+    def _label(self, parent, text):
+        return tk.Label(parent, text=text, bg=P["bg"], fg=P["muted"],
+                        font=(FONT, 9), anchor="w")
+
+    def _entry(self, parent, show=None, ph=None):
+        # 平时无边框，聚焦时显示蓝色描边；ph 为灰色占位提示（QQ 登录框风格）
+        e = tk.Entry(parent, relief="flat", bg=P["inp"], fg=P["txt"],
+                     insertbackground=P["txt"], font=(FONT, 10),
+                     highlightthickness=0, highlightbackground=P["acc"],
+                     highlightcolor=P["acc"], show=show or "")
+        e.bind("<FocusIn>", lambda _e: (e.configure(bg=P["inp_f"], highlightthickness=1)))
+        e.bind("<FocusOut>", lambda _e: (e.configure(bg=P["inp"], highlightthickness=0)))
+        e._ph, e._ph_on = ph, False
+        e._ph_show = show or ""   # 密码框真实输入时的遮蔽符；占位提示不受遮蔽
+        if ph:
+            if e._ph_show:
+                e.configure(show="")  # 占位态先显示灰字，输入时才变圆点
+            e.insert(0, ph)
+            e._ph_on = True
+            e.configure(fg=P["dim"])
+            e.bind("<FocusIn>", lambda _e: self._ph_clear(e), add="+")
+            e.bind("<FocusOut>", lambda _e: self._ph_restore(e), add="+")
+        return e
+
+    def _ph_clear(self, e):
+        if e._ph_on:
+            e.delete(0, "end")
+            e.configure(fg=P["txt"])
+            if getattr(e, "_ph_show", ""):
+                e.configure(show=e._ph_show)  # 进入真实输入态：密码框恢复圆点遮蔽
+            e._ph_on = False
+
+    def _ph_restore(self, e):
+        if not e.get().strip():
+            if getattr(e, "_ph_show", ""):
+                e.configure(show="")  # 空内容时退为占位灰字
+            e.insert(0, e._ph)
+            e._ph_on = True
+            e.configure(fg=P["dim"])
+
+    def _build(self):
+        """Wallpaper 现代风格：左侧导航栏 + 右侧内容区"""
+        # ---- 左侧导航栏 ----
+        side = tk.Frame(self.root, bg=P["side"], width=132)
+        side.pack(side="left", fill="y")
+        side.pack_propagate(False)
+        # 顶部朦胧渐变光影条
+        self.side_glow = tk.Canvas(side, bg=P["side"], highlightthickness=0, bd=0)
+        self.side_glow.place(x=0, y=0, relwidth=1.0, height=80)
+        self.side_glow.bind("<Configure>", self._draw_side_glow)
+        # 圆角矩形导航项（Logo 不再重复出现）
+        self._tabs = {}
+        nav_top = tk.Frame(side, bg=P["side"])
+        nav_top.pack(fill="x", padx=10, pady=(88, 0))
+        self._tabs["over"] = _RNav(nav_top, "概览", lambda: self._switch_tab("over"))
+        self._tabs["over"].pack(fill="x", pady=(0, 6))
+        self._tabs["log"] = _RNav(nav_top, "日志", lambda: self._switch_tab("log"))
+        self._tabs["log"].pack(fill="x")
+
+        # ---- 右侧内容区 ----
+        content = tk.Frame(self.root, bg=P["bg"])
+        content.pack(side="left", fill="both", expand=True)
+
+        # 顶部 hero：朦胧渐变 + 光影光斑 + 页面标题 + 状态胶囊
+        self._page_title = "概览"
+        self.hero = tk.Canvas(content, bg=P["bg"], highlightthickness=0, bd=0, height=80)
+        self.hero.pack(fill="x")
+        self.hero.bind("<Configure>", self._draw_hero)
+        self.capsule = tk.Canvas(self.hero, width=76, height=26, bg="#1C2234",
+                                 highlightthickness=0, bd=0)
+        self.capsule.place(relx=1.0, x=-88, y=22)
+        self.capsule.create_text(48, 13, text="检测中", fill=P["txt"],
+                                 font=(FONT, 8, "bold"))
+
+        # 面板容器
+        self.page_over = tk.Frame(content, bg=P["bg"])
+        self.page_log = tk.Frame(content, bg=P["bg"])
+        self.page_over.pack(fill="both", expand=True)
+        self._current = "over"
+        self._apply_nav_style()
+
+        # ---- 概览页：圆角数据卡片 ----
+        self.cards = tk.Frame(self.page_over, bg=P["bg"])
+        self.cards.pack(fill="x", padx=22, pady=(14, 0))
+        for col in range(3):
+            self.cards.columnconfigure(col, weight=1, uniform="cards")
+        self.card_net_v = tk.StringVar(value="—")
+        self.card_isp_v = tk.StringVar(value="—")
+        self.card_state_v = tk.StringVar(value="—")
+        _RoundedCard(self.cards, "当前网络", self.card_net_v).grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        _RoundedCard(self.cards, "运营商", self.card_isp_v).grid(row=0, column=1, sticky="ew", padx=(4, 4))
+        _RoundedCard(self.cards, "登录状态", self.card_state_v).grid(row=0, column=2, sticky="ew", padx=(4, 0))
+
+        # ---- 概览页：表单 ----
+        body = tk.Frame(self.page_over, bg=P["bg"])
+        body.pack(fill="both", expand=True, padx=22, pady=(6, 0))
+
+        self._label(body, "账号").pack(anchor="w", pady=(10, 3))
+        self.ent_user = self._entry(body, ph="学号")
+        self.ent_user.pack(fill="x", ipady=7)
+
+        self._label(body, "密码").pack(anchor="w", pady=(10, 3))
+        pwd_row = tk.Frame(body, bg=P["bg"])
+        pwd_row.pack(fill="x")
+        self.ent_pwd = self._entry(pwd_row, show="•", ph="密码")
+        self.ent_pwd.pack(side="left", fill="x", expand=True, ipady=7)
+        # 密码可见性切换（QQ/微信登录标配）
+        self.btn_eye = _RoundBtn(pwd_row, "显示", self._toggle_pwd,
+                                 primary=False, width=58, height=34)
+        self.btn_eye.pack(side="left", padx=(8, 0))
+
+        # QQ/微信式回车链：账号框回车跳密码框，密码框回车直接保存并测试连接
+        self.ent_user.bind("<Return>", lambda _e: self.ent_pwd.focus_set())
+        self.ent_pwd.bind("<Return>", lambda _e: self._save_test())
+
+        self._label(body, "运营商").pack(anchor="w", pady=(10, 3))
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        style.configure("Domain.TCombobox", fieldbackground=P["inp"], background=P["inp"],
+                        foreground=P["txt"], arrowcolor=P["muted"], bordercolor=P["inp"],
+                        lightcolor=P["inp"], darkcolor=P["inp"], insertcolor=P["txt"],
+                        selectbackground=P["acc"], selectforeground=P["acc_fg"],
+                        font=(FONT, 10))
+        style.map("Domain.TCombobox",
+                  fieldbackground=[("readonly", P["inp"])],
+                  selectbackground=[("readonly", P["inp"])],
+                  foreground=[("readonly", P["txt"])])
+        self.root.option_add("*TCombobox*Listbox.background", P["inp"])
+        self.root.option_add("*TCombobox*Listbox.foreground", P["txt"])
+        self.root.option_add("*TCombobox*Listbox.selectBackground", P["acc"])
+        self.root.option_add("*TCombobox*Listbox.selectForeground", P["acc_fg"])
+        self.root.option_add("*TCombobox*Listbox.font", (FONT, 10))
+        self.cmb_domain = ttk.Combobox(body, values=("电信", "联通", "移动无线", "移动有线", "学生", "教师"),
+                                      style="Domain.TCombobox", state="readonly")
+        self.cmb_domain.pack(fill="x", ipady=5)
+        self.cmb_domain.bind("<<ComboboxSelected>>", self._on_domain_pick)
+
+        # 高级设置按钮
+        self.btn_adv = tk.Button(
+            body, text="高级设置 ▾", relief="flat", bg=P["btn"],
+            activebackground=P["btn_f"], fg=P["btn_txt"], activeforeground=P["btn_txt"],
+            font=(FONT, 9), cursor="hand2", command=self._toggle_adv, borderwidth=0,
+            pady=5, padx=12)
+        self.btn_adv.pack(anchor="w", pady=(12, 0))
+        self._adv_visible = False
+        self.adv_frame = tk.Frame(body, bg=P["bg"])
+
+        # ---- 高级设置：两列网格 ----
+        grid = tk.Frame(self.adv_frame, bg=P["bg"])
+        grid.pack(fill="x", pady=(8, 0))
+        grid.columnconfigure(0, weight=1, uniform="adv")
+        grid.columnconfigure(1, weight=1, uniform="adv")
+
+        self.ent_portal = self._grid_item(grid, "认证门户地址", 0, 0)
+        self.ent_domain = self._grid_item(grid, "运营商后缀", 0, 1)
+        # ac_id / type / client_type 是学校认证固定参数（默认 1），不需要用户填写，保留在配置里
+        self.ent_check = self._grid_item(grid, "检查网址", 1, 0)
+
+        row3 = tk.Frame(self.adv_frame, bg=P["bg"])
+        row3.pack(fill="x", pady=(10, 0))
+        row3.columnconfigure(0, weight=1, uniform="adv2")
+        row3.columnconfigure(1, weight=1, uniform="adv2")
+        tk.Label(row3, text="网络偏好", bg=P["bg"], fg=P["muted"],
+                 font=(FONT, 9)).grid(row=0, column=0, sticky="w", pady=(0, 3))
+        self.cmb_prefer = ttk.Combobox(row3, values=("有线网络优先", "无线网络优先"),
+                                      style="Domain.TCombobox", state="readonly")
+        self.cmb_prefer.grid(row=1, column=0, sticky="ew", padx=(0, 6), ipady=3)
+        self.btn_opt = tk.Button(
+            row3, text="一键系统优化", relief="flat", bg=P["btn"],
+            activebackground=P["btn_f"], fg=P["btn_txt"], activeforeground=P["btn_txt"],
+            font=(FONT, 9), cursor="hand2", command=self._run_opt, borderwidth=0, pady=6)
+        self.btn_opt.grid(row=1, column=1, sticky="ew", padx=(6, 0))
+        self.lbl_opt = tk.Label(self.adv_frame, text="", bg=P["bg"],
+                                fg=P["dim"], font=(FONT, 8), wraplength=400)
+        self.lbl_opt.pack(anchor="w", pady=(4, 0))
+
+        # ---- 概览页：版本与更新检查 ----
+        ver_row = tk.Frame(self.page_over, bg=P["bg"])
+        ver_row.pack(fill="x", padx=22, pady=(10, 0))
+        self.lbl_ver = tk.Label(ver_row, text="当前版本 v" + APP_VERSION,
+                                bg=P["bg"], fg=P["dim"], font=(FONT, 8))
+        self.lbl_ver.pack(side="left")
+        self.btn_update = tk.Label(ver_row, text="检查更新", bg=P["bg"], fg=P["acc"],
+                                   font=(FONT, 8), cursor="hand2")
+        self.btn_update.pack(side="left", padx=(12, 0))
+        self.btn_update.bind("<Button-1>", lambda _e: self._check_update())
+
+        # ---- 概览页：底部按钮 ----
+        btns = tk.Frame(self.page_over, bg=P["bg"])
+        btns.pack(fill="x", padx=22, pady=(12, 16))
+        self.lbl_status = tk.Label(btns, textvariable=self.status_var, bg=P["bg"],
+                                   fg=P["muted"], font=(FONT, 8), anchor="w")
+        self.lbl_status.pack(side="left", fill="x", expand=True)
+        self.btn_save = _RoundBtn(btns, "保存", self._save, primary=True, width=96, height=34)
+        self.btn_save.pack(side="right")
+        self.btn_test = _RoundBtn(btns, "保存并测试连接", self._save_test, primary=False, width=150, height=34)
+        self.btn_test.pack(side="right", padx=(0, 8))
+
+        # ---- 日志页 ----
+        log_area = tk.Frame(self.page_log, bg=P["bg"])
+        log_area.pack(fill="both", expand=True, padx=22, pady=(14, 0))
+        self.txt_log = tk.Text(log_area, bg=P["inp"], fg=P["txt"], font=("Consolas", 9),
+                               relief="flat", wrap="none", state="disabled",
+                               padx=10, pady=8, highlightthickness=0, insertbackground=P["txt"])
+        sb = _GlassScrollbar(log_area, command=self.txt_log.yview)
+        self.txt_log.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.txt_log.pack(side="left", fill="both", expand=True)
+        log_btns = tk.Frame(self.page_log, bg=P["bg"])
+        log_btns.pack(fill="x", padx=22, pady=(12, 16))
+        self.btn_refresh = _RoundBtn(log_btns, "刷新", self._load_log, primary=False, width=76, height=30)
+        self.btn_refresh.pack(side="right")
+
+        self._load_values()
+        self._q = queue.Queue()
+        threading.Thread(target=self._bg_status, daemon=True).start()
+        self._poll_job = self.root.after(1000, self._poll_status)
+
+    def _apply_nav_style(self):
+        for name, nav in self._tabs.items():
+            nav.set_active(name == self._current)
+
+    def _switch_tab(self, name):
+        if name == self._current:
+            return
+        self._current = name
+        self._apply_nav_style()
+        self._page_title = "概览" if name == "over" else "日志"
+        self._draw_hero()
+        if name == "log":
+            if self._adv_visible:
+                self._toggle_adv()
+            self.page_over.pack_forget()
+            self.page_log.pack(fill="both", expand=True)
+            self._load_log()
+        else:
+            self.page_log.pack_forget()
+            self.page_over.pack(fill="both", expand=True)
+
+    def _load_log(self):
+        lines = []
+        try:
+            with open(_LOG, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()[-5000:]  # 支持完整历史（数千行无压力）
+        except OSError:
+            lines = ["（还没有日志）\n"]
+        self.txt_log.configure(state="normal")
+        self.txt_log.delete("1.0", "end")
+        self.txt_log.insert("1.0", "".join(lines))
+        self.txt_log.configure(state="disabled")
+        self.txt_log.see("end")
+        self._fit_log_window()
+
+    def _fit_log_window(self):
+        """日志自适应：窗口只调大不调小；按最近日志行的真实像素宽调整，避免老日志超长行把窗口撑满屏"""
+        try:
+            text = self.txt_log.get("1.0", "end-1c")
+        except Exception:
+            return
+        if not text.strip():
+            return
+        lines = text.splitlines()[-500:]  # 只看最近 500 行（历史开机自启路径等超长行不参与）
+        f = tkfont.Font(family="Consolas", size=9)
+        max_w = max((f.measure(l.rstrip("\n")) for l in lines), default=0)
+        # 窗口宽 = 侧栏 132 + 内容区左右留白 44 + 滚动条 10 + 最长行真实像素宽 + 余量 30
+        need_w = 132 + 44 + 10 + max_w + 30
+        need_w = min(need_w, int(self.root.winfo_screenwidth() * 0.72))
+        need_w = max(need_w, int(480 * self._scale * 0.75))
+        # 高度：尽量多显示几行，但不超过屏幕 82%
+        line_h = f.metrics("linespace")
+        need_h = 200 + min(len(lines), 100) * line_h
+        need_h = min(need_h, int(self.root.winfo_screenheight() * 0.82))
+        need_h = max(need_h, int(410 * self._scale * 0.75))
+        cur_w, cur_h = self.root.winfo_width(), self.root.winfo_height()
+        if need_w > cur_w or need_h > cur_h:
+            self._geom_abs(max(cur_w, need_w), max(cur_h, need_h))
+
+    def _grid_item(self, parent, label, row, col):
+        tk.Label(parent, text=label, bg=P["bg"], fg=P["muted"],
+                 font=(FONT, 9)).grid(row=row * 2, column=col, sticky="w", pady=(6, 3),
+                                      padx=(0, 8))
+        e = self._entry(parent)
+        e.grid(row=row * 2 + 1, column=col, sticky="ew", padx=(0, 8), ipady=4)
+        return e
+
+    def _bg_status(self):
+        """后台线程持续检测网络状态，结果交给主线程刷新卡片与胶囊"""
+        last = None
+        while True:
+            try:
+                kind, ip = pick_link()
+                online = is_online() if kind else False
+                if (kind, ip, online) != last:
+                    last = (kind, ip, online)
+                    self._q.put((kind, ip, online))
+            except Exception:
+                pass
+            time.sleep(5)
+
+    def _poll_status(self):
+        """主线程轮询队列，刷新状态 UI"""
+        try:
+            if not self.root.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        while True:
+            try:
+                item = self._q.get_nowait()
+            except queue.Empty:
+                break
+            if isinstance(item, tuple) and len(item) == 2 and item[0] == "test":
+                # 连接测试结果（后台线程回传）
+                self.status_var.set(item[1])
+                self._testing = False
+            elif isinstance(item, tuple) and len(item) == 2 and item[0] == "update":
+                # 更新检查结果（后台线程回传）
+                self._apply_update_result(item[1])
+            else:
+                kind, ip, online = item
+                self._apply_status(kind, ip, online)
+        try:
+            self._poll_job = self.root.after(1000, self._poll_status)
+        except tk.TclError:
+            pass  # 窗口已销毁，停止轮询
+
+    def _apply_status(self, kind, ip, online):
+        self.card_net_v.set("%s %s" % (kind, ip) if kind else "未连接")
+        self.card_isp_v.set(_DOMAIN_TO_CN.get(cfg.get("domain", ""), cfg.get("domain", "") or "—"))
+        self.card_state_v.set("已认证" if online else ("未认证" if kind else "—"))
+        self.capsule.delete("all")
+        color = P["ok"] if online else (P["err"] if kind else P["dim"])
+        self.capsule.create_oval(8, 6, 18, 16, fill=color, outline="")
+        self.capsule.create_oval(8, 6, 18, 16, fill="", outline=color, width=1)
+        self.capsule.create_text(48, 13, text=("在线" if online else "离线"), fill=P["txt"],
+                                 font=(FONT, 8, "bold"))
+
+    def _on_domain_pick(self, _evt=None):
+        """下拉选中文运营商后，同步把对应后缀填进高级设置里的后缀框"""
+        cn = self.cmb_domain.get().strip()
+        self.ent_domain.delete(0, "end")
+        self.ent_domain.insert(0, _CN_TO_DOMAIN.get(cn, cn))
+
+    def _toggle_adv(self):
+        self._adv_visible = not self._adv_visible
+        if self._adv_visible:
+            self.adv_frame.pack(fill="x")
+            self.btn_adv.configure(text="收起高级设置 ▴")
+            # 展开时保证窗口足够高；宽度保持用户当前设置
+            need_h = int(660 * self._scale * 0.75)
+            if self.root.winfo_height() < need_h:
+                self._geom_abs(self.root.winfo_width(), need_h)
+            self.root.minsize(int(480 * self._scale * 0.75), need_h)
+        else:
+            self.adv_frame.pack_forget()
+            self.btn_adv.configure(text="高级设置 ▾")
+            self.root.minsize(int(480 * self._scale * 0.75), int(410 * self._scale * 0.75))
+
+    def _toggle_pwd(self):
+        """切换密码明文/密文显示"""
+        if self.ent_pwd._ph_on:
+            self._ph_clear(self.ent_pwd)  # 占位态先进入真实输入态
+        if self.ent_pwd.cget("show") == "":
+            self.ent_pwd.configure(show="•")
+            self.btn_eye.set_text("显示")
+        else:
+            self.ent_pwd.configure(show="")
+            self.btn_eye.set_text("隐藏")
+
+    def _set_entry(self, e, val):
+        """填充配置值；空值恢复灰色占位提示"""
+        e._ph_on = False
+        e.delete(0, "end")
+        e.configure(fg=P["txt"])
+        if getattr(e, "_ph_show", ""):
+            e.configure(show=e._ph_show)  # 密码框填真实密码时恢复圆点遮蔽
+        if val:
+            e.insert(0, val)
+        else:
+            self._ph_restore(e)
+
+    def _load_values(self):
+        self._set_entry(self.ent_user, cfg.get("username", ""))
+        self._set_entry(self.ent_pwd, cfg.get("password", ""))
+        self.cmb_domain.set(_DOMAIN_TO_CN.get(cfg.get("domain", ""), cfg.get("domain", "")))
+        self.ent_domain.insert(0, cfg.get("domain", ""))
+        self.ent_portal.insert(0, cfg.get("portal", ""))
+        self.ent_check.insert(0, cfg.get("check_url", ""))
+        self.cmb_prefer.set("无线网络优先" if cfg.get("prefer") == "wifi" else "有线网络优先")
+        if sysopt_done():
+            self.lbl_opt.configure(text="✓ 已执行过系统优化", fg=P["ok"])
+
+    def _run_opt(self):
+        if getattr(self, "_opting", False):
+            return
+        self._opting = True
+        try:
+            self.lbl_opt.configure(text="正在请求管理员权限…（如弹出 UAC 请点“是”）", fg=P["muted"])
+            self.root.update_idletasks()
+            if request_sysopt():
+                self.lbl_opt.configure(
+                    text="已发出优化请求，授权后自动执行。完成结果写入日志。", fg=P["ok"])
+            else:
+                self.lbl_opt.configure(text="请求失败，请右键 exe 以管理员身份运行后再点此按钮", fg=P["err"])
+        finally:
+            self._opting = False
+
+    def _collect(self):
+        # 占位提示状态视为空值
+        def _val(e):
+            return "" if e._ph_on else e.get().strip()
+        # 运营商后缀优先取高级设置里的实际值（下拉只是快捷方式）
+        dom = self.ent_domain.get().strip() or _CN_TO_DOMAIN.get(self.cmb_domain.get().strip(), "")
+        # 认证参数是学校固定值，不暴露给用户，沿用已保存的或默认 1
+        return {
+            "username": _val(self.ent_user),
+            "password": _val(self.ent_pwd),
+            "domain": dom,
+            "portal": self.ent_portal.get().strip(),
+            "ac_id": cfg.get("ac_id", "1") or "1",
+            "type": cfg.get("type", "1") or "1",
+            "client_type": cfg.get("client_type", "1") or "1",
+            "check_url": self.ent_check.get().strip() or CHECK_URL,
+            "prefer": "wifi" if self.cmb_prefer.get().strip() == "无线网络优先" else "wired",
+        }
+
+    def _check_update(self):
+        """手动检查更新：后台查 GitHub 最新 Release，不阻塞界面"""
+        if getattr(self, "_updating", False):
+            return
+        self._updating = True
+        self.btn_update.configure(text="检查中…", fg=P["muted"], cursor="arrow")
+        threading.Thread(target=self._check_update_bg, daemon=True).start()
+
+    def _check_update_bg(self):
+        self._q.put(("update", check_latest(GITHUB_OWNER, GITHUB_REPO)))
+
+    def _apply_update_result(self, info):
+        self._updating = False
+        self.lbl_ver.configure(text="当前版本 v" + APP_VERSION)
+        if info is None:
+            self.btn_update.configure(text="检查失败，点击重试", fg=P["err"], cursor="hand2")
+            self.btn_update.bind("<Button-1>", lambda _e: self._check_update())
+            return
+        if _ver_tuple(info["tag"]) > _ver_tuple(APP_VERSION):
+            self.lbl_ver.configure(text="当前版本 v%s → 新版 v%s" % (APP_VERSION, info["tag"].lstrip("v")))
+            self.btn_update.configure(text="下载 v" + info["tag"].lstrip("v"), fg=P["ok"], cursor="hand2")
+            if info["url"]:
+                self.btn_update.bind("<Button-1>", lambda _e: webbrowser.open(info["url"]))
+            else:
+                self.btn_update.bind("<Button-1>", lambda _e: self._check_update())
+        else:
+            self.lbl_ver.configure(text="当前版本 v%s（已是最新）" % APP_VERSION)
+            self.btn_update.configure(text="已是最新版本", fg=P["dim"], cursor="arrow")
+            self.btn_update.bind("<Button-1>", lambda _e: self._check_update())
+
+    def _save(self) -> bool:
+        data = self._collect()
+        if not data["username"] or not data["password"]:
+            self.status_var.set("请填写账号和密码")
+            return False
+        for k, v in data.items():
+            cfg[k] = v
+        cfg["portal"] = cfg["portal"].rstrip("/") or PORTAL
+        save_config()
+        _save_secrets()
+        self.status_var.set("已保存")
+        return True
+
+    def _save_test(self):
+        if getattr(self, "_testing", False):
+            return  # 连接测试进行中，忽略连点/重复回车
+        if not self._save():
+            return
+        self._testing = True
+        self.status_var.set("正在测试连接…")
+        # 链路等待 + 登录验证最长可达 1-2 分钟，必须在后台线程跑，否则界面假死
+        threading.Thread(target=self._run_test_bg, daemon=True).start()
+
+    def _run_test_bg(self):
+        try:
+            self._q.put(("test", ensure_online()))
+        except Exception as e:
+            self._q.put(("test", "测试异常：%s" % e))
+
+
+def _set_window_icon(root):
+    try:
+        base = os.path.dirname(os.path.abspath(sys.argv[0] if getattr(sys, "frozen", False) else __file__))
+        ico = os.path.join(base, "campus_icon.ico")
+        if getattr(sys, "frozen", False):
+            ico = os.path.join(sys._MEIPASS, "campus_icon.ico")
+        if os.path.exists(ico):
+            root.iconbitmap(ico)
+    except Exception:
+        pass
+
+
+def run_config_gui():
+    enable_dpi_awareness()
+    root = tk.Tk()
+    _set_window_icon(root)
+    _ConfigUI(root)
+    root.mainloop()
+
+
+def main():
+    load_config()
+    args = sys.argv[1:]
+    headless = "--headless" in args
+    if "--sysopt" in args:
+        try:
+            result = run_sysopt()
+            log("系统优化完成：%s" % result)
+        except Exception as e:
+            log("系统优化异常：%s" % e)
+        return
+    missing = not cfg["username"].strip() or not cfg["password"].strip()
+    if "--config" in args:
+        run_config_gui()
+        return
+    if missing:
+        if headless:
+            try:
+                os.makedirs(_DATA_DIR, exist_ok=True)
+                if not os.path.exists(_CONFIG):
+                    save_config()
+            except OSError:
+                pass
+            if _secrets_failed:
+                log("密码库解密未就绪（DPAPI 凭据加载中），本次跳过，稍后自动重试")
+            else:
+                log("未配置账号密码：双击本程序打开配置窗口，或运行 --config")
+            return
+        run_config_gui()
+        return
+    # 凭据齐全：全程静默，只做「需要登录吗」检查
+    result = ensure_online()
+    if headless:
+        # 后台自动连接（计划任务触发）：重要结果弹系统通知，其余保持静默
+        if result.startswith("登录成功"):
+            notify("校园网自动连接", result)
+        elif result.startswith("多次登录未成功"):
+            notify("校园网自动连接失败", result, kind="error")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as e:
+        log("运行异常：%s" % e)

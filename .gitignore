@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+build/
+dist/
+work/
+*.spec
+登录器.exe
+登录器-同学版*/
+*.zip
