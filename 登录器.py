@@ -48,7 +48,7 @@ from tkinter import ttk
 
 # ============ 目录与默认配置 ============
 APP_NAME = "登录器"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.1"
 GITHUB_OWNER = "zaisleep"   # GitHub 用户名（更新检查用）
 GITHUB_REPO = "campus-net-login"
 _BASE_DIR = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
@@ -65,7 +65,8 @@ _ALPHA = "LVoJPiCN2R8G90yg+hmFHuacZ1OWMnrsSTXkYpUq/3dlbfKwv6xztjI7DeBE45QA"
 cfg = {"username": "", "domain": "@dxwx", "portal": PORTAL,
        "ac_id": "1", "type": "1", "client_type": "1",
        "check_url": CHECK_URL, "check_keyword": "",
-       "prefer": "wired"}   # 网络偏好：wired=有线优先（默认），wifi=无线优先
+       "prefer": "wired",           # 网络偏好：wired=有线优先（默认），wifi=无线优先
+       "wifi_ssid": "SWPU-EDU"}     # 既无有线又无无线时自动连接的校园网 WiFi
 
 
 def log(msg: str):
@@ -171,11 +172,13 @@ def load_config():
     try:
         with open(_CONFIG, "r", encoding="utf-8") as f:
             raw = json.load(f)
+        if not isinstance(raw, dict):
+            raw = {}
         for k in cfg:
             if k in raw:
                 cfg[k] = raw[k]
     except (OSError, ValueError):
-        pass
+        raw = {}
     if raw.get("password"):
         try:
             cfg["password"] = str(raw["password"])
@@ -193,6 +196,7 @@ def load_config():
     cfg["prefer"] = cfg.get("prefer", "wired")
     if cfg["prefer"] not in ("wired", "wifi"):
         cfg["prefer"] = "wired"
+    cfg["wifi_ssid"] = str(cfg.get("wifi_ssid", "") or "SWPU-EDU").strip() or "SWPU-EDU"
     cfg["portal"] = cfg["portal"].rstrip("/") or PORTAL
     cfg["check_url"] = cfg["check_url"] or CHECK_URL
 
@@ -480,15 +484,19 @@ def _same_host(h1: str, h2: str) -> bool:
         h1 == h2 or h1.endswith("." + h2) or h2.endswith("." + h1))
 
 
+_PROBE_TIMEOUT = 1.5  # 外网探测单次超时：实测正常 0.6s 内返回，1.5s 足以区分"慢"与"不通"，
+                      # 同时把命中不可达 CDN 节点时的等待从 3s 压到 1.5s（总耗时更稳）
+
+
 def is_online() -> bool:
     url = cfg.get("check_url") or CHECK_URL
     try:
-        status, final_url, raw = _http_fetch(url, 3.0, _BIND_IP)
+        status, final_url, raw = _http_fetch(url, _PROBE_TIMEOUT, _BIND_IP)
     except Exception:
         if not _BIND_IP:
             return False
         try:
-            status, final_url, raw = _http_fetch(url, 3.0, "")
+            status, final_url, raw = _http_fetch(url, _PROBE_TIMEOUT, "")
         except Exception:
             return False
     data = raw.lower()
@@ -782,6 +790,7 @@ def request_sysopt():
 # ============ 主流程：需要登录时出手，不需要则退 ============
 LINK_WAIT = 30     # 网卡在途（拿地址中）时的最长等待（秒）
 NO_LINK_GIVEUP = 6  # 无任何活动网卡时快速放弃的观察窗口（秒）
+WIFI_CONNECT_WAIT = 40  # 开启 WiFi 后等待无线出口就绪的最长时间（秒）
 
 
 def _wait_link(prefer_wifi: bool):
@@ -817,6 +826,212 @@ def _wait_link(prefer_wifi: bool):
     return "", ""
 
 
+def _wlan_iface_info():
+    """取物理无线网卡的 (FriendlyName, AdapterName GUID)。
+    FriendlyName 如 'WLAN 2'（用于 netsh），GUID 如 '{923ED864-...}'（用于 wlanapi 精确对准这块网卡）。
+    带 INCLUDE_ALL_INTERFACES：网卡被禁用后默认枚举不到，必须带此标志才能拿回名字重新启用。"""
+    fallback = ("", "")
+    try:
+        size = ctypes.c_ulong(64 * 1024)
+        buf = ctypes.create_string_buffer(size.value)
+        # 0x100 INCLUDE_ALL_INTERFACES | 0x80 SKIP_GATEWAYS | 0x8 SKIP_DNS | 0x10 SKIP_ANYCAST
+        if ctypes.windll.iphlpapi.GetAdaptersAddresses(
+                socket.AF_INET, 0x100 | 0x80 | 0x8 | 0x10, None,
+                ctypes.cast(buf, ctypes.POINTER(_IP_ADAPTER_ADDRESSES)),
+                ctypes.byref(size)) != 0:
+            return fallback
+        p = ctypes.cast(buf, ctypes.POINTER(_IP_ADAPTER_ADDRESSES))
+        while p:
+            a = p.contents
+            p = a.Next
+            if a.IfType != 71:
+                continue
+            name = a.FriendlyName or ""
+            desc = a.Description or ""
+            blob = (name + " " + desc).lower()
+            if any(w in blob for w in _VIRTUAL_HINTS):
+                continue
+            # 排除 Wi-Fi Direct 虚拟网卡和未命名的「本地连接*」隐藏适配器（中英文系统）
+            if "wi-fi direct" in blob or name.startswith(("本地连接*", "Local Area Connection*")):
+                continue
+            guid = (a.AdapterName or b"").decode("ascii", "ignore")
+            cand = (name, guid.upper())
+            if a.OperStatus == 6:  # NotPresent：驱动残留/幽灵网卡，优先不用
+                if not fallback[0]:
+                    fallback = cand
+                continue
+            return cand
+    except Exception:
+        return fallback
+    return fallback
+
+
+def _wlan_iface() -> str:
+    """取物理无线网卡的 FriendlyName（如 'WLAN 2'），用于开启 WLAN 无线电。"""
+    return _wlan_iface_info()[0]
+
+
+_WLAN_RADIO_OPCODE = 4  # wlan_intf_opcode_radio_state（WLAN_INTF_OPCODE 从 0 递增：4）
+_DOT11_RADIO_ON, _DOT11_RADIO_OFF = 1, 2  # DOT11_RADIO_STATE: UNKNOWN=0, ON=1, OFF=2
+
+
+def _wlan_set_radio(on: bool) -> bool:
+    """开关 WiFi 软件无线电（等同设置里的 WiFi 开关；需管理员权限，普通权限返回 5）。
+
+    实测经验（MT7922 / Win11）：opcode 必须是 wlan_intf_opcode_radio_state = 4；
+    WLAN_PHY_RADIO_STATE 为 3 个 DWORD（12 字节）；DOT11_RADIO_STATE: ON=1、OFF=2（0 是 UNKNOWN）。"""
+    rc = -1
+    try:
+        wlan = ctypes.windll.wlanapi
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [("Data1", ctypes.c_ulong), ("Data2", ctypes.c_ushort),
+                        ("Data3", ctypes.c_ushort), ("Data4", ctypes.c_ubyte * 8)]
+
+        class _WLAN_INTERFACE_INFO(ctypes.Structure):
+            _fields_ = [("InterfaceGuid", _GUID),
+                        ("strInterfaceDescription", ctypes.c_wchar * 256),
+                        ("isState", ctypes.c_int)]
+
+        class _WLAN_INTERFACE_INFO_LIST(ctypes.Structure):
+            _fields_ = [("dwNumberOfItems", ctypes.c_ulong),
+                        ("dwIndex", ctypes.c_ulong),
+                        ("InterfaceInfo", _WLAN_INTERFACE_INFO * 1)]
+
+        class _WLAN_PHY_RADIO_STATE(ctypes.Structure):
+            _fields_ = [("dwPhyIndex", ctypes.c_ulong),
+                        ("dot11SoftwareRadioState", ctypes.c_long),
+                        ("dot11HardwareRadioState", ctypes.c_long)]
+
+        wlan.WlanOpenHandle.argtypes = [ctypes.c_ulong, ctypes.c_void_p,
+                                        ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_void_p)]
+        wlan.WlanOpenHandle.restype = ctypes.c_ulong
+        wlan.WlanEnumInterfaces.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                            ctypes.POINTER(ctypes.POINTER(_WLAN_INTERFACE_INFO_LIST))]
+        wlan.WlanEnumInterfaces.restype = ctypes.c_ulong
+        wlan.WlanSetInterface.argtypes = [ctypes.c_void_p, ctypes.POINTER(_GUID), ctypes.c_ulong,
+                                          ctypes.c_ulong, ctypes.c_void_p, ctypes.c_void_p]
+        wlan.WlanSetInterface.restype = ctypes.c_ulong
+        wlan.WlanQueryInterface.argtypes = [ctypes.c_void_p, ctypes.POINTER(_GUID), ctypes.c_ulong,
+                                            ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong),
+                                            ctypes.POINTER(ctypes.c_void_p),
+                                            ctypes.POINTER(ctypes.c_ulong)]
+        wlan.WlanQueryInterface.restype = ctypes.c_ulong
+        wlan.WlanFreeMemory.argtypes = [ctypes.c_void_p]
+        wlan.WlanCloseHandle.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+
+        handle = ctypes.c_void_p()
+        negotiated = ctypes.c_ulong()
+        rc = wlan.WlanOpenHandle(2, None, ctypes.byref(negotiated), ctypes.byref(handle))
+        if rc != 0:
+            return False
+        try:
+            p_list = ctypes.POINTER(_WLAN_INTERFACE_INFO_LIST)()
+            rc = wlan.WlanEnumInterfaces(handle, None, ctypes.byref(p_list))
+            if rc != 0:
+                return False
+            try:
+                n = p_list.contents.dwNumberOfItems
+                if n < 1:
+                    return False
+                arr = ctypes.cast(ctypes.addressof(p_list.contents.InterfaceInfo),
+                                  ctypes.POINTER(_WLAN_INTERFACE_INFO))
+                # 优先选物理网卡那块（按 AdapterName GUID 匹配），找不到再用第一个
+                target = arr[0]
+                want = _wlan_iface_info()[1]
+                if want:
+                    for i in range(n):
+                        g = arr[i].InterfaceGuid
+                        s = ("{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}" % (
+                            g.Data1, g.Data2, g.Data3, g.Data4[0], g.Data4[1], g.Data4[2],
+                            g.Data4[3], g.Data4[4], g.Data4[5], g.Data4[6], g.Data4[7])).upper()
+                        if s == want:
+                            target = arr[i]
+                            break
+                radio = _WLAN_PHY_RADIO_STATE(0, _DOT11_RADIO_ON if on else _DOT11_RADIO_OFF, 0)
+                # 先查当前软件开关状态：已是目标状态就直接返回，避免无谓的切换
+                qsize = ctypes.c_ulong()
+                qdata = ctypes.c_void_p()
+                qtype = ctypes.c_ulong()
+                qrc = wlan.WlanQueryInterface(
+                    handle, ctypes.byref(target.InterfaceGuid), _WLAN_RADIO_OPCODE, None,
+                    ctypes.byref(qsize), ctypes.byref(qdata), ctypes.byref(qtype))
+                if qrc == 0 and qdata and qsize.value >= 16:
+                    try:
+                        vals = (ctypes.c_ulong * (qsize.value // 4)).from_address(qdata.value)
+                        nphy = vals[0]
+                        for i in range(min(nphy, 64)):
+                            base = 1 + i * 3
+                            if vals[base] == 0:  # PHY 0 = 当前接口主 PHY
+                                if vals[base + 1] == (1 if on else 2):
+                                    return True
+                                break
+                    finally:
+                        wlan.WlanFreeMemory(qdata)
+                rc = wlan.WlanSetInterface(
+                    handle, ctypes.byref(target.InterfaceGuid), _WLAN_RADIO_OPCODE,
+                    ctypes.sizeof(radio), ctypes.byref(radio), None)
+                return rc == 0
+            finally:
+                wlan.WlanFreeMemory(p_list)
+        finally:
+            wlan.WlanCloseHandle(handle, None)
+    except Exception:
+        return False
+
+
+def _enable_wifi(ssid: str) -> bool:
+    """打开 WiFi 开关（无线电）并连接指定 SSID（须已保存过该网络的凭据）。不动无线网卡本身。"""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        # 1) 打开 WiFi 无线电开关（管理员权限下生效；普通权限被拒则静默忽略）
+        if not _wlan_set_radio(True) and _is_admin():
+            log("打开 WiFi 开关失败（WlanSetInterface radio_state 被拒）")
+        # 2) 连接已保存的校园网（普通权限即可）
+        #    无线电刚打开时网卡要几秒才就绪，connect 可能暂时被拒 → 每秒重试，最多 15 秒
+        r = None
+        for _ in range(15):
+            r = subprocess.run(["netsh", "wlan", "connect", "name=" + ssid],
+                               capture_output=True, timeout=15, creationflags=flags)
+            if r.returncode == 0:
+                return True
+            time.sleep(1)
+        out = ((r.stderr or r.stdout or b"").decode("mbcs", "replace") if r else "").strip()
+        log("连接 WiFi %s 失败：%s" % (ssid, out[:120] or ("rc=%d" % (r.returncode if r else -1))))
+        return False
+    except Exception as e:
+        log("开启 WiFi 失败：%s" % e)
+        return False
+
+
+def _wait_wifi(ssid: str):
+    """开启 WiFi 并等待出口就绪，返回 (kind, ip)。
+    等待期间若出现有线出口（用户插回了网线）也一并返回，交给调用方按有线处理。"""
+    if not _enable_wifi(ssid):
+        return "", ""
+    deadline = time.time() + WIFI_CONNECT_WAIT
+    while time.time() < deadline:
+        for kind, ip in _link_candidates():
+            if kind:
+                return kind, ip
+        time.sleep(1)
+    return "", ""
+
+
+def _wifi_off() -> None:
+    """有线已连时关闭 WiFi：已连接则断开 + 关闭 WiFi 软件无线电开关（等同设置里的 WiFi 开关）。
+    不碰无线网卡本身（不禁用适配器）；仅当拿不到管理员权限时才可能关不掉。"""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if any(k == "无线" for k, _ in _link_candidates()):
+        try:
+            subprocess.run(["netsh", "wlan", "disconnect"],
+                           capture_output=True, timeout=10, creationflags=flags)
+        except Exception:
+            pass
+    if not _wlan_set_radio(False) and _is_admin():
+        log("关闭 WiFi 失败（WlanSetInterface radio_state 被拒）")
+
+
 def needs_login() -> bool:
     """「需要登录吗」判定：外网探测失败（断网 / 被认证页劫持 / 会话被踢）即需要登录。"""
     return not is_online()
@@ -825,28 +1040,46 @@ def needs_login() -> bool:
 def ensure_online() -> str:
     """确保当前在线，返回本次结果文案。"""
     global _BIND_IP
+    _BIND_IP = ""
     prefer_wifi = cfg.get("prefer") == "wifi"
     kind, ip = _wait_link(prefer_wifi)
+    if kind == "有线":
+        # 有线已连：主动关闭 WiFi（省电、避免双网），不打开 WiFi
+        # 无线优先模式不动 WiFi，避免「偏好无线却把无线关了」的自相矛盾
+        if not prefer_wifi:
+            log("已连有线（%s），关闭 WiFi" % ip)
+            _wifi_off()
+    elif not kind:
+        # 既没插网线、也没开 WiFi：主动打开 WiFi 并连接校园网
+        ssid = cfg.get("wifi_ssid") or "SWPU-EDU"
+        log("未检测到有线/无线出口，尝试开启 WiFi 并连接 %s" % ssid)
+        kind, ip = _wait_wifi(ssid)
+        if kind == "有线":
+            # 等 WiFi 期间用户插回了网线：按有线优先处理，关掉 WiFi
+            log("检测到有线（%s），关闭 WiFi" % ip)
+            _wifi_off()
     if not kind:
         log("无可用出口（未连接有线/无线），等待下次触发")
         return "未检测到可用网卡（有线/无线），请检查连接后重试"
     _BIND_IP = ip
-    if not needs_login():
-        log("已在线，无需登录（%s %s）" % (kind, ip))
-        return "已在线，无需登录（%s %s）" % (kind, ip)
     for attempt in range(3):
         if not needs_login():
             log("已在线，无需登录（%s %s）" % (kind, ip))
             return "已在线，无需登录（%s %s）" % (kind, ip)
         if login():
-            # 认证已通过，多试探几轮确认外网真通（每 2 秒一次，最多 3 轮）
-            for _ in range(3):
-                time.sleep(2)
+            # 认证已通过：1 秒一次快速确认外网真通；总窗口 8 秒
+            # （旧版 3×2 秒 + 探针 ≈7.8 秒，这里不缩短反而略放宽，portal 放行慢也不会误判）
+            deadline = time.time() + 8.0
+            while True:
+                time.sleep(1)
                 if not needs_login():
                     log("登录成功，外网已连通（%s %s）" % (kind, ip))
                     return "登录成功，外网已连通（%s %s）" % (kind, ip)
+                if time.time() >= deadline:
+                    break
             log("登录通过但外网未连通，稍后重试")
-        time.sleep(4 * (attempt + 1))
+        if attempt < 2:  # 最后一轮失败后不再空等，直接报错退出
+            time.sleep(4 * (attempt + 1))
     log("多次登录未成功，等待下次触发（%s %s）" % (kind, ip))
     return "多次登录未成功，请检查账号密码与认证参数（详见日志）"
 
@@ -1432,7 +1665,7 @@ _AUTOSTART_XML = """<?xml version="1.0" encoding="UTF-16"?>
     <Principal id="Author">
       <UserId>__USER__</UserId>
       <LogonType>InteractiveToken</LogonType>
-      <RunLevel>LeastPrivilege</RunLevel>
+      <RunLevel>__RUNLEVEL__</RunLevel>
     </Principal>
   </Principals>
   <Settings>
@@ -1451,7 +1684,7 @@ _AUTOSTART_XML = """<?xml version="1.0" encoding="UTF-16"?>
     <Hidden>false</Hidden>
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <WakeToRun>false</WakeToRun>
-    <ExecutionTimeLimit>PT3M</ExecutionTimeLimit>
+    <ExecutionTimeLimit>PT10M</ExecutionTimeLimit>
     <Priority>7</Priority>
   </Settings>
   <Actions Context="Author">
@@ -1484,6 +1717,86 @@ def autostart_enabled():
         return False
 
 
+def autostart_is_high() -> bool:
+    """计划任务是否以最高权限运行（决定后台能否自动开启 WiFi 无线电）。"""
+    try:
+        r = subprocess.run(["schtasks", "/query", "/tn", _AUTOSTART_TASK, "/xml"],
+                           capture_output=True, timeout=8)
+        if r.returncode != 0:
+            return False
+        return b"HighestAvailable" in r.stdout
+    except Exception:
+        return False
+
+
+def _elevate_self(arg: str) -> bool:
+    """弹一次 UAC，以管理员身份重启自身并附带指定参数（授权一次，之后静默）。"""
+    try:
+        if getattr(sys, "frozen", False):
+            exe, params = sys.executable, arg
+        else:
+            cand = os.path.join(os.path.dirname(os.path.abspath(__file__)), "登录器.exe")
+            if os.path.exists(cand):
+                exe, params = cand, arg
+            else:
+                exe, params = sys.executable, '"%s" %s' % (os.path.abspath(__file__), arg)
+        if not exe:
+            return False
+        shell32 = ctypes.windll.shell32
+        shell32.ShellExecuteW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p,
+                                          ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_int]
+        shell32.ShellExecuteW.restype = ctypes.c_void_p
+        ret = shell32.ShellExecuteW(None, "runas", exe, params, None, 0)
+        return bool(ret) and ret > 32  # ShellExecute 返回值 >32 表示成功启动
+    except Exception:
+        return False
+
+
+def _elevate_to_register() -> bool:
+    """弹一次 UAC，以管理员身份重启自身完成最高权限任务注册（授权一次，之后静默）。"""
+    return _elevate_self("--register-task")
+
+
+def _elevate_headless() -> bool:
+    """双击启动且非管理员时：弹一次 UAC，以管理员身份静默执行一次完整检测（可开关无线网卡）。"""
+    return _elevate_self("--headless")
+
+
+def _is_admin() -> bool:
+    """当前进程是否具备管理员权限（决定能否注册最高权限计划任务、开启 WiFi 无线电）。"""
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _register_autostart(cmd, args, user, runlevel) -> bool:
+    """按指定权限级别注册计划任务，返回是否成功。"""
+    def esc(s):
+        return (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                .replace('"', "&quot;"))
+
+    xml = (_AUTOSTART_XML
+           .replace("__USER__", esc(user))
+           .replace("__CMD__", esc(cmd))
+           .replace("__ARGS__", esc(args))
+           .replace("__RUNLEVEL__", runlevel))
+    # 带 pid 的唯一临时文件名：避免 GUI 线程与提权后的 --register-task 进程同时写同一个文件
+    path = os.path.join(tempfile.gettempdir(), "校园网登录器任务_%d.xml" % os.getpid())
+    # schtasks 解析 XML 需 UTF-16（带 BOM），UTF-8 会报“无法切换编码/文档语法”错误
+    with open(path, "w", encoding="utf-16") as f:
+        f.write(xml)
+    try:
+        r = subprocess.run(["schtasks", "/create", "/tn", _AUTOSTART_TASK,
+                            "/xml", path, "/f"], capture_output=True, timeout=20)
+        return r.returncode == 0
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
 def autostart_set(enabled: bool):
     """一键开启/关闭「开机自动连接」计划任务，返回 (成功与否, 提示语)"""
     try:
@@ -1491,28 +1804,12 @@ def autostart_set(enabled: bool):
             cmd, args = _autostart_cmd()
             user = "%s\\%s" % (os.environ.get("USERDOMAIN", "") or ".",
                                os.environ.get("USERNAME", ""))
-            xml = (_AUTOSTART_XML
-                   .replace("__USER__", user)
-                   .replace("__CMD__", cmd)
-                   .replace("__ARGS__", args))
-            path = os.path.join(tempfile.gettempdir(), "校园网登录器任务.xml")
-            # schtasks 解析 XML 需 UTF-16（带 BOM），UTF-8 会报“无法切换编码/文档语法”错误
-            with open(path, "w", encoding="utf-16") as f:
-                f.write(xml)
-            try:
-                r = subprocess.run(["schtasks", "/create", "/tn", _AUTOSTART_TASK,
-                                    "/xml", path, "/f"], capture_output=True, timeout=20)
-                ok = r.returncode == 0
-            finally:
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
-            if not ok:
-                err = (r.stderr or r.stdout or b"").decode("utf-8", "replace").strip()
-                hint = "注册失败，请以管理员身份运行本程序后再试"
-                return False, (hint if not err else "%s（%s）" % (hint, err[:60]))
-            return True, "已开启：开机 / 联网时自动检测并登录"
+            # 管理员：直接注册最高权限任务（后台才能开启 WiFi 无线电）；失败回退普通权限
+            if _is_admin() and _register_autostart(cmd, args, user, "HighestAvailable"):
+                return True, "已开启：开机 / 联网时自动检测并登录（含自动连接 WiFi）"
+            if _register_autostart(cmd, args, user, "LeastPrivilege"):
+                return True, "已开启：开机 / 联网时自动检测并登录（管理员运行可解锁自动开 WiFi）"
+            return False, "注册失败，请以管理员身份运行本程序后再试"
         else:
             r = subprocess.run(["schtasks", "/delete", "/tn", _AUTOSTART_TASK, "/f"],
                                capture_output=True, timeout=20)
@@ -1524,10 +1821,20 @@ def autostart_set(enabled: bool):
 
 
 def ensure_autostart():
-    """默认开启「开机自动连接」：计划任务不存在时自动注册，失败静默（不打扰用户）"""
+    """默认开启「开机自动连接」：任务不存在时注册；管理员运行且任务权限不足时升级为最高权限。"""
     try:
-        if not autostart_enabled():
+        if not autostart_enabled() or (_is_admin() and not autostart_is_high()):
             autostart_set(True)
+    except Exception:
+        pass
+
+
+def _ensure_autostart_interactive():
+    """交互模式后台：注册任务（若不存在）+ 管理员升级 + 非管理员弹一次 UAC 解锁「自动开 WiFi」。"""
+    try:
+        ensure_autostart()
+        if not _is_admin() and autostart_enabled() and not autostart_is_high():
+            _elevate_to_register()
     except Exception:
         pass
 
@@ -2520,10 +2827,18 @@ def run_config_gui():
 
 def main():
     load_config()
-    # 默认开启「开机自动连接」：计划任务不存在时后台静默注册，失败不打扰用户
-    threading.Thread(target=ensure_autostart, daemon=True).start()
     args = sys.argv[1:]
     headless = "--headless" in args
+
+    if "--register-task" in args:
+        # 提权后重新进入：注册最高权限任务后退出（解锁「自动开 WiFi」）
+        try:
+            ok, msg = autostart_set(True)
+            log("以管理员权限注册开机自动连接任务：%s（%s）" % ("成功" if ok else "失败", msg))
+        except Exception as e:
+            log("以管理员权限注册任务异常：%s" % e)
+        return
+
     if "--sysopt" in args:
         try:
             result = run_sysopt()
@@ -2531,26 +2846,46 @@ def main():
         except Exception as e:
             log("系统优化异常：%s" % e)
         return
+
     missing = not cfg["username"].strip() or not cfg["password"].strip()
-    if "--config" in args:
-        run_config_gui()
-        return
-    if missing:
+
+    # 1) 打开配置窗口的两条路径（--config 或尚未配置账号）
+    if "--config" in args or missing:
         if headless:
-            try:
-                os.makedirs(_DATA_DIR, exist_ok=True)
-                if not os.path.exists(_CONFIG):
-                    save_config()
-            except OSError:
-                pass
-            if _secrets_failed:
-                log("密码库解密未就绪（DPAPI 凭据加载中），本次跳过，稍后自动重试")
-            else:
-                log("未配置账号密码：双击本程序打开配置窗口，或运行 --config")
+            if missing:
+                try:
+                    os.makedirs(_DATA_DIR, exist_ok=True)
+                    if not os.path.exists(_CONFIG):
+                        save_config()
+                except OSError:
+                    pass
+                if _secrets_failed:
+                    log("密码库解密未就绪（DPAPI 凭据加载中），本次跳过，稍后自动重试")
+                else:
+                    log("未配置账号密码：双击本程序打开配置窗口，或运行 --config")
             return
+        # GUI 路径：后台注册/升级任务（非管理员且权限不足时弹一次 UAC），不阻塞界面
+        threading.Thread(target=_ensure_autostart_interactive, daemon=True).start()
         run_config_gui()
         return
-    # 凭据齐全：全程静默，只做「需要登录吗」检查
+
+    # 2) 双击启动（已配置凭据、非 headless）且非管理员：弹一次 UAC，
+    #    由最高权限的 --headless 子进程完成检测与 WiFi 开关（改无线电需要管理员权限）
+    if (not headless) and (not _is_admin()):
+        if _elevate_headless():
+            log("已请求管理员权限执行检测（请在 UAC 弹窗点「是」）")
+            return
+        # 用户拒绝 UAC：降级为普通权限继续（只能断开/连接已开启的 WiFi，无法开关 WiFi 开关）
+
+    # 3) 静默检测主流程
+    if headless:
+        # 后台静默：任务不存在时注册，不弹任何窗（退出前会等它完成，避免线程随进程被杀）
+        at = threading.Thread(target=ensure_autostart, daemon=True)
+        at.start()
+    else:
+        # 正常权限的交互启动：后台确保任务存在/已升级
+        threading.Thread(target=_ensure_autostart_interactive, daemon=True).start()
+
     result = ensure_online()
     if headless:
         # 后台自动连接（计划任务触发）：重要结果弹系统通知，其余保持静默
@@ -2558,6 +2893,10 @@ def main():
             notify("校园网自动连接", result)
         elif result.startswith("多次登录未成功"):
             notify("校园网自动连接失败", result, kind="error")
+        try:
+            at.join(timeout=6)  # 等后台注册任务完成（正常 <1 秒）
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
