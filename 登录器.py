@@ -1264,21 +1264,22 @@ def _toast(title, msg, icon):
 FONT = "Microsoft YaHei UI"
 
 _PALETTES = {
-    # 极简黑白（豆包式）：纯黑底 + 纯白字 + 灰色层次，强调色改为纯白/纯黑反色按钮，不使用蓝紫渐变
+    # 极简黑白（豆包式）：按豆包桌面端实际取色 —— 内容区纯黑 #000、侧栏 #0F0F0F、
+    # 标题栏 #212121、卡片/输入框/气泡 #181818–#1A1A1A、描边 #292929、白字 + 灰层次
     "dark": {
-        "bg": "#0A0A0A", "side": "#111111", "side_act": "#1F1F1F",
-        "inp": "#1A1A1A", "inp_f": "#232323",
-        "line": "#2A2A2A", "txt": "#FFFFFF", "muted": "#9E9E9E", "dim": "#666666",
-        "acc": "#FFFFFF", "acc_d": "#E6E6E6", "acc_p": "#CFCFCF", "acc_fg": "#0A0A0A",
-        "btn": "#1C1C1C", "btn_f": "#282828", "btn_p": "#333333", "btn_txt": "#EDEDED",
+        "bg": "#000000", "side": "#0F0F0F", "cap": "#212121", "side_act": "#181818",
+        "inp": "#1A1A1A", "inp_f": "#242424",
+        "line": "#292929", "txt": "#F2F2F2", "muted": "#A3A3A3", "dim": "#6B6B6B",
+        "acc": "#FFFFFF", "acc_d": "#E6E6E6", "acc_p": "#CFCFCF", "acc_fg": "#000000",
+        "btn": "#1A1A1A", "btn_f": "#262626", "btn_p": "#303030", "btn_txt": "#EDEDED",
         "ok": "#FFFFFF", "err": "#FF6B6B",
     },
     "light": {
-        "bg": "#FFFFFF", "side": "#F7F7F7", "side_act": "#ECECEC",
-        "inp": "#F2F2F2", "inp_f": "#E9E9E9",
-        "line": "#E3E3E3", "txt": "#0A0A0A", "muted": "#737373", "dim": "#A8A8A8",
+        "bg": "#FFFFFF", "side": "#F7F7F7", "cap": "#F2F2F2", "side_act": "#EBEBEB",
+        "inp": "#F4F4F4", "inp_f": "#EBEBEB",
+        "line": "#E3E3E3", "txt": "#111111", "muted": "#767676", "dim": "#A6A6A6",
         "acc": "#111111", "acc_d": "#2B2B2B", "acc_p": "#3D3D3D", "acc_fg": "#FFFFFF",
-        "btn": "#F0F0F0", "btn_f": "#E3E3E3", "btn_p": "#D8D8D8", "btn_txt": "#111111",
+        "btn": "#F2F2F2", "btn_f": "#E6E6E6", "btn_p": "#DADADA", "btn_txt": "#111111",
         "ok": "#111111", "err": "#DC2626",
     },
 }
@@ -1335,7 +1336,7 @@ def _set_titlebar_dark(root, dark: bool):
                     c = hx.lstrip("#")
                     return (int(c[0:2], 16) | (int(c[2:4], 16) << 8)
                             | (int(c[4:6], 16) << 16))
-                cap = ctypes.c_int(_colorref(P["side"]))
+                cap = ctypes.c_int(_colorref(P.get("cap") or P["side"]))
                 txt = ctypes.c_int(_colorref(P["txt"]))
                 bd = ctypes.c_int(_colorref(P["line"]))
                 # 35=DWMWA_CAPTION_COLOR 36=DWMWA_TEXT_COLOR 34=DWMWA_BORDER_COLOR
@@ -2229,9 +2230,8 @@ class _ConfigUI:
         side = tk.Frame(self.root, bg=P["side"], width=132)
         side.pack(side="left", fill="y")
         side.pack_propagate(False)
-        # 侧栏与内容区之间 1px 细分隔线（极简黑白：替代原蓝色光晕）
-        tk.Frame(self.root, bg=P["line"], width=1).pack(side="left", fill="y")
-        # 顶部画布（占位，不再绘制渐变光晕）
+        # 侧栏（#0F0F0F）与内容区（#000000）靠底色差自然分层，不加分隔线（同豆包）
+        # 顶部画布（占位，不绘制渐变光晕）
         self.side_glow = tk.Canvas(side, bg=P["side"], highlightthickness=0, bd=0)
         self.side_glow.place(x=0, y=0, relwidth=1.0, height=80)
         self.side_glow.bind("<Configure>", self._draw_side_glow)
