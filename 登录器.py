@@ -48,7 +48,7 @@ from tkinter import ttk
 
 # ============ 目录与默认配置 ============
 APP_NAME = "登录器"
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.4.2"
 GITHUB_OWNER = "zaisleep"   # GitHub 用户名（更新检查用）
 GITHUB_REPO = "campus-net-login"
 _BASE_DIR = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
@@ -1264,21 +1264,22 @@ def _toast(title, msg, icon):
 FONT = "Microsoft YaHei UI"
 
 _PALETTES = {
+    # 极简黑白（豆包式）：纯黑底 + 纯白字 + 灰色层次，强调色改为纯白/纯黑反色按钮，不使用蓝紫渐变
     "dark": {
-        "bg": "#121318", "side": "#17181F", "side_act": "#1F212B",
-        "inp": "#20222C", "inp_f": "#262936",
-        "line": "#2A2D38", "txt": "#F0F1F5", "muted": "#8B90A0", "dim": "#5A5F6E",
-        "acc": "#3D8BFD", "acc_d": "#2F6FE0", "acc_p": "#275FC4", "acc_fg": "#FFFFFF",
-        "btn": "#20222C", "btn_f": "#2A2D38", "btn_p": "#24262F", "btn_txt": "#E8EAF0",
-        "ok": "#35C98B", "err": "#F06464",
+        "bg": "#0A0A0A", "side": "#111111", "side_act": "#1F1F1F",
+        "inp": "#1A1A1A", "inp_f": "#232323",
+        "line": "#2A2A2A", "txt": "#FFFFFF", "muted": "#9E9E9E", "dim": "#666666",
+        "acc": "#FFFFFF", "acc_d": "#E6E6E6", "acc_p": "#CFCFCF", "acc_fg": "#0A0A0A",
+        "btn": "#1C1C1C", "btn_f": "#282828", "btn_p": "#333333", "btn_txt": "#EDEDED",
+        "ok": "#FFFFFF", "err": "#FF6B6B",
     },
     "light": {
-        "bg": "#F4F4F8", "side": "#ECECF4", "side_act": "#E1E1EE",
-        "inp": "#F1F1F6", "inp_f": "#E7E7F0",
-        "line": "#E5E5EC", "txt": "#101014", "muted": "#74747E", "dim": "#A9A9B4",
-        "acc": "#2C5CE6", "acc_d": "#2449BE", "acc_p": "#1F3FA8", "acc_fg": "#FFFFFF",
-        "btn": "#E9E9F1", "btn_f": "#DDDDE8", "btn_p": "#D3D3E0", "btn_txt": "#101014",
-        "ok": "#1E9D6B", "err": "#D64545",
+        "bg": "#FFFFFF", "side": "#F7F7F7", "side_act": "#ECECEC",
+        "inp": "#F2F2F2", "inp_f": "#E9E9E9",
+        "line": "#E3E3E3", "txt": "#0A0A0A", "muted": "#737373", "dim": "#A8A8A8",
+        "acc": "#111111", "acc_d": "#2B2B2B", "acc_p": "#3D3D3D", "acc_fg": "#FFFFFF",
+        "btn": "#F0F0F0", "btn_f": "#E3E3E3", "btn_p": "#D8D8D8", "btn_txt": "#111111",
+        "ok": "#111111", "err": "#DC2626",
     },
 }
 
@@ -1389,7 +1390,7 @@ class _RoundedCard(tk.Canvas):
 
 
 class _RNav(tk.Canvas):
-    """圆角矩形导航项：选中蓝竖条 + 高亮底，hover 微亮"""
+    """圆角矩形导航项：选中白色竖条 + 高亮底，hover 微亮"""
 
     def __init__(self, parent, text, cmd, height=36):
         super().__init__(parent, height=height, bg=P["side"], highlightthickness=0, bd=0)
@@ -1422,7 +1423,7 @@ class _RNav(tk.Canvas):
         if self.active or self._hover:
             _round_rect(self, 0, 0, w, self._h, 9, fill=P["side_act"])
         if self.active:
-            # 左侧圆角蓝色竖条
+            # 左侧圆角竖条（深色主题纯白 / 浅色主题纯黑）
             _round_rect(self, 7, 10, 11, self._h - 10, 2, fill=P["acc"])
         color = P["txt"] if (self.active or self._hover) else P["muted"]
         self.create_text(24 if not self.active else 20, self._h / 2, text=self._text,
@@ -1504,8 +1505,10 @@ class _GlassScrollbar(tk.Canvas):
         return y0, y1
 
     def _thumb_color(self):
-        # 磨砂玻璃：白色按透明度叠加在轨道色上（拖动 52% → hover 40% → 常态 28% → 闲置 14%）
+        # 磨砂玻璃：以文字色按透明度叠加在轨道色上（深色=向白混合，浅色=向黑混合）
+        # 拖动 52% → hover 40% → 常态 28% → 闲置 14%
         base = tuple(int(P["inp"][i:i + 2], 16) for i in (1, 3, 5))
+        tgt = tuple(int(P["txt"][i:i + 2], 16) for i in (1, 3, 5))
         if self._drag:
             t = 0.52
         elif self._hover:
@@ -1514,7 +1517,7 @@ class _GlassScrollbar(tk.Canvas):
             t = 0.14
         else:
             t = 0.28
-        col = tuple(round(c + (255 - c) * t) for c in base)
+        col = tuple(round(c + (g - c) * t) for c, g in zip(base, tgt))
         return "#%02X%02X%02X" % col
 
     def _draw(self, *_):
@@ -1892,7 +1895,7 @@ def stage_uninstall():
 
 
 class _UpdateDialog:
-    """更新进度小窗：沿用主界面的视觉语言（深色圆角 + 顶部渐变头图 + 主色进度条）"""
+    """更新进度小窗：沿用主界面的视觉语言（黑白极简 + 圆角 + 反色进度条）"""
 
     W = 460
     HEAD_H = 96
@@ -1916,7 +1919,7 @@ class _UpdateDialog:
             pass
         self.top.protocol("WM_DELETE_WINDOW", self._cancel)
 
-        # 顶部渐变头图：应用图标 + 标题 + 副标题（与主界面 hero 同一套渐变）
+        # 顶部头图：进度图标 + 标题 + 副标题（极简黑白纯色，与主界面同一套配色）
         self.head = tk.Canvas(self.top, width=self.W, height=self.HEAD_H, bg=P["bg"],
                               highlightthickness=0, bd=0)
         self.head.pack(fill="x")
@@ -1992,24 +1995,24 @@ class _UpdateDialog:
         cv = self.head
         cv.delete("all")
         h = self.HEAD_H
-        for y in range(0, h, 2):
-            cv.create_line(0, y, w, y, fill=_blend_hex("#232A42", P["bg"], y / float(h)))
-        # 图标块：圆角方块 + 下载箭头（完成时变绿底对勾）
+        # 极简黑白：纯色头图 + 底部细分隔线（不再使用蓝色渐变）
+        cv.create_line(0, h - 1, w, h - 1, fill=P["line"])
+        # 图标块：圆角方块 + 下载箭头（完成时同样反色：底=强调色，图形=对比色）
         done = self._state == "done"
         chip = P["ok"] if done else P["acc"]
+        # 两套主题里 ok 与 acc 同色（深色=纯白底、浅色=纯黑底），图形统一用对比色
+        glyph = P["acc_fg"]
         x0, y0 = 28, (h - 40) // 2
         x1, y1 = x0 + 40, y0 + 40
         _round_rect(cv, x0, y0, x1, y1, 11, fill=chip)
-        cv.create_line(x0 + 12, y0 + 2.5, x1 - 12, y0 + 2.5,
-                       fill=_blend_hex(chip, "#FFFFFF", 0.35), width=2)
         cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
         if done:
             cv.create_line(cx - 9, cy + 1, cx - 3, cy + 7, cx + 9, cy - 7,
-                           fill="#FFFFFF", width=3, joinstyle="round", capstyle="round")
+                           fill=glyph, width=3, joinstyle="round", capstyle="round")
         else:
-            cv.create_line(cx, cy - 8, cx, cy + 7, fill="#FFFFFF", width=3, capstyle="round")
+            cv.create_line(cx, cy - 8, cx, cy + 7, fill=glyph, width=3, capstyle="round")
             cv.create_line(cx - 7, cy, cx, cy + 7, cx + 7, cy,
-                           fill="#FFFFFF", width=3, joinstyle="round", capstyle="round")
+                           fill=glyph, width=3, joinstyle="round", capstyle="round")
         cv.create_text(x1 + 16, y0 + 10, text="发现新版本 v" + self._new_ver, anchor="w",
                        fill=P["txt"], font=(FONT, 13, "bold"))
         cv.create_text(x1 + 16, y0 + 33, text="校园网自动连接 · 更新完成后自动重启", anchor="w",
@@ -2066,11 +2069,8 @@ class _UpdateDialog:
             return
         color = P["ok"] if self._state == "done" else P["acc"]
         fw = min(w, max(h, int(w * self._frac)))
+        # 极简黑白：纯色实心进度条，不加蓝色高光
         _round_rect(self.bar, 0, 0, fw, h, r, fill=color)
-        if fw > 16:
-            # 顶部一条柔和高光，和主界面的渐变质感一致
-            self.bar.create_line(r + 2, 2.5, fw - r - 2, 2.5,
-                                 fill=_blend_hex(color, "#FFFFFF", 0.30), width=1.5)
 
 
 class _ConfigUI:
@@ -2110,6 +2110,17 @@ class _ConfigUI:
         self.status_var = tk.StringVar(value="")
         self._build()
         self.root.after(50, lambda: _apply_round_corner(self.root))
+        # 标题栏配色：窗口映射前 wm_frame 句柄尚未定型，DWM 属性会落空，
+        # 映射后再补两次（与更新进度窗 _apply_native_style 一致），保证深色主题下标题栏也是纯黑
+        self.root.after(80, self._refresh_titlebar)
+        self.root.after(280, self._refresh_titlebar)
+
+    def _refresh_titlebar(self):
+        try:
+            if self.root.winfo_exists():
+                _set_titlebar_dark(self.root, _THEME == "dark")
+        except tk.TclError:
+            pass
 
     def _center(self):
         """窗口打开时屏幕居中偏上（QQ/微信登录窗的默认位置习惯）"""
@@ -2120,25 +2131,25 @@ class _ConfigUI:
         self.root.geometry("%dx%d+%d+%d" % (w, h, x, y))
 
     def _draw_hero(self, *_):
-        """内容区顶部朦胧渐变（纯渐变，无斑点）"""
-        w = self.hero.winfo_width()
+        """内容区顶部标题栏（极简黑白：纯色底，无渐变光晕）"""
+        try:
+            w = self.hero.winfo_width()
+        except tk.TclError:
+            return
         if w <= 4:
             return
         self.hero.delete("hero")
         h = 80
-        for y in range(0, h, 2):
-            self.hero.create_line(0, y, w, y, fill=_blend_hex("#20263C", "#121318", y / h),
-                                  tags="hero")
+        self.hero.create_line(0, h - 1, w, h - 1, fill=P["line"], tags="hero")
         self.hero.create_text(22, h - 35, text=self._page_title, anchor="w", fill=P["txt"],
                               font=(FONT, 13, "bold"), tags="hero")
 
     def _draw_side_glow(self, *_):
-        w = self.side_glow.winfo_width()
-        if w <= 2:
-            return
-        self.side_glow.delete("all")
-        for y in range(0, 80, 2):
-            self.side_glow.create_line(0, y, w, y, fill=_blend_hex("#1C1F33", "#17181F", y / 80))
+        """侧栏顶部画布（极简黑白：不画光晕，仅保留占位；分隔线由 1px 竖线控件负责）"""
+        try:
+            self.side_glow.delete("all")
+        except tk.TclError:
+            pass
 
     def _geom(self, w, h):
         self._geom_abs(int(w * self._scale * 0.75), int(h * self._scale * 0.75))
@@ -2177,7 +2188,7 @@ class _ConfigUI:
                         font=(FONT, 9), anchor="w")
 
     def _entry(self, parent, show=None, ph=None):
-        # 平时无边框，聚焦时显示蓝色描边；ph 为灰色占位提示（QQ 登录框风格）
+        # 平时无边框，聚焦时显示亮色描边；ph 为灰色占位提示（QQ 登录框风格）
         e = tk.Entry(parent, relief="flat", bg=P["inp"], fg=P["txt"],
                      insertbackground=P["txt"], font=(FONT, 10),
                      highlightthickness=0, highlightbackground=P["acc"],
@@ -2218,7 +2229,9 @@ class _ConfigUI:
         side = tk.Frame(self.root, bg=P["side"], width=132)
         side.pack(side="left", fill="y")
         side.pack_propagate(False)
-        # 顶部朦胧渐变光影条
+        # 侧栏与内容区之间 1px 细分隔线（极简黑白：替代原蓝色光晕）
+        tk.Frame(self.root, bg=P["line"], width=1).pack(side="left", fill="y")
+        # 顶部画布（占位，不再绘制渐变光晕）
         self.side_glow = tk.Canvas(side, bg=P["side"], highlightthickness=0, bd=0)
         self.side_glow.place(x=0, y=0, relwidth=1.0, height=80)
         self.side_glow.bind("<Configure>", self._draw_side_glow)
@@ -2235,12 +2248,12 @@ class _ConfigUI:
         content = tk.Frame(self.root, bg=P["bg"])
         content.pack(side="left", fill="both", expand=True)
 
-        # 顶部 hero：朦胧渐变 + 光影光斑 + 页面标题 + 状态胶囊
+        # 顶部 hero：纯色标题栏 + 页面标题 + 状态胶囊
         self._page_title = "概览"
         self.hero = tk.Canvas(content, bg=P["bg"], highlightthickness=0, bd=0, height=80)
         self.hero.pack(fill="x")
         self.hero.bind("<Configure>", self._draw_hero)
-        self.capsule = tk.Canvas(self.hero, width=76, height=26, bg="#1C2234",
+        self.capsule = tk.Canvas(self.hero, width=76, height=26, bg=P["inp"],
                                  highlightthickness=0, bd=0)
         self.capsule.place(relx=1.0, x=-88, y=22)
         self.capsule.create_text(48, 13, text="检测中", fill=P["txt"],
@@ -2609,29 +2622,45 @@ class _ConfigUI:
             self._opting = False
 
     def _ask_uninstall(self):
-        """弹出深色确认窗，确认后执行卸载"""
+        """弹出确认窗（跟随系统明暗与 DPI 缩放），确认后执行卸载"""
         top = tk.Toplevel(self.root)
         top.title("卸载")
         top.configure(bg=P["bg"])
         top.transient(self.root)
         top.grab_set()
         top.resizable(False, False)
-        w, h = 400, 216
-        x = self.root.winfo_rootx() + (self.root.winfo_width() - w) // 2
-        y = self.root.winfo_rooty() + (self.root.winfo_height() - h) // 2
-        top.geometry("%dx%d+%d+%d" % (w, h, max(x, 0), max(y, 0)))
+        w = int(420 * self._scale * 0.75)
         top.protocol("WM_DELETE_WINDOW", top.destroy)
 
         tk.Label(top, text="卸载登录器？", bg=P["bg"], fg=P["txt"],
                  font=(FONT, 12, "bold")).pack(pady=(20, 8))
-        tk.Label(top, text="将删除开机自动连接的计划任务、全部账号配置与日志，\n以及本程序文件（exe）。此操作不可恢复。",
-                 bg=P["bg"], fg=P["muted"], font=(FONT, 9), justify="center").pack(pady=(0, 16))
+        tk.Label(top, text="将删除开机自动连接的计划任务、全部账号配置与日志，以及本程序文件（exe）。此操作不可恢复。",
+                 bg=P["bg"], fg=P["muted"], font=(FONT, 9), justify="center",
+                 wraplength=w - 56).pack(padx=28, pady=(0, 16))
 
         btns = tk.Frame(top, bg=P["bg"])
         btns.pack(pady=(0, 16))
         _RoundBtn(btns, "取消", top.destroy, primary=False, width=96, height=34).pack(side="left", padx=(0, 12))
         _RoundBtn(btns, "确认卸载", lambda: (top.destroy(), self._do_uninstall()),
                   danger=True, width=120, height=34).pack(side="left")
+
+        # 按实际内容高度定尺寸（高 DPI 下文字变大也不会被裁切）
+        top.update_idletasks()
+        h = top.winfo_reqheight()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - w) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - h) // 2
+        top.geometry("%dx%d+%d+%d" % (w, h, max(x, 0), max(y, 0)))
+
+        # 映射后再套标题栏配色 / 圆角（与主窗口、更新窗一致）
+        def _style():
+            try:
+                if top.winfo_exists():
+                    _set_titlebar_dark(top, _THEME == "dark")
+                    _apply_round_corner(top)
+            except tk.TclError:
+                pass
+        top.after(40, _style)
+        top.after(220, _style)
 
     def _do_uninstall(self):
         """执行卸载：清计划任务 + 清数据 → 生成删除 exe 的批处理 → 退出"""

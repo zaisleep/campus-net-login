@@ -2,9 +2,9 @@
 
 > 西南石油大学校园网（深澜 srun）Windows 一键自动登录工具 —— 配置一次，全程静默托管你的校园网连接。
 
-![Windows](https://img.shields.io/badge/Windows-10%2F11-3D8BFD?logo=windows&logoColor=white)
-![Python](https://img.shields.io/badge/Python-3.12+-3776AB?logo=python&logoColor=white)
-![License](https://img.shields.io/badge/License-MIT-35C98B)
+![Windows](https://img.shields.io/badge/Windows-10%2F11-0A0A0A?style=flat-square&labelColor=0A0A0A&logo=windows&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.12%2B-0A0A0A?style=flat-square&labelColor=0A0A0A&logo=python&logoColor=white)
+![License](https://img.shields.io/badge/License-MIT-0A0A0A?style=flat-square&labelColor=0A0A0A)
 
 ## 它解决什么问题
 
@@ -16,7 +16,7 @@
 
 ## 界面
 
-主配置窗口（深色圆角，自动跟随系统明暗主题）：
+主配置窗口（极简黑白 · 纯黑底白字，自动跟随系统明暗主题）：
 
 ![主界面](screenshots/main.png)
 
@@ -43,7 +43,8 @@
 
 **体验细节**
 
-- 深色圆角现代界面，自动跟随系统明暗主题
+- 极简黑白现代界面（纯黑 + 纯白 + 灰度层次，白色反色主按钮），自动跟随系统明暗主题
+- 同风格应用图标：纯黑圆角方块 + 纯白 D，深浅色任务栏均清晰
 - 密码可见性切换、回车链式跳转、防重复提交、窗口尺寸记忆
 - 日志页自适应窗口，长日志一行完整显示
 
