@@ -1373,6 +1373,8 @@ def _hex_mix(c1, c2, t):
 # ============ 自绘标题栏：去掉原生标题栏（保留系统阴影 / 圆角 / 任务栏 / 最大化动画） ============
 _WM_NCCALCSIZE = 0x0083
 _WM_GETMINMAXINFO = 0x0024
+_WM_NCLBUTTONDOWN = 0x00A1
+_WM_NCLBUTTONDBLCLK = 0x00A3
 _GWLP_WNDPROC = -4
 _SWP_FRAMECHANGED = 0x0020 | 0x0002 | 0x0004 | 0x0001  # FRAMECHANGED|NOSIZE|NOMOVE|NOZORDER
 _LRESULT = ctypes.c_ssize_t
@@ -1480,6 +1482,18 @@ def _install_custom_frame(root) -> bool:
     user32.CallWindowProcW.argtypes = [ctypes.c_void_p, wintypes.HWND, wintypes.UINT,
                                        wintypes.WPARAM, wintypes.LPARAM]
     user32.CallWindowProcW.restype = _LRESULT
+    user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.SendMessageW.restype = _LRESULT
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.ScreenToClient.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+    user32.IsZoomed.argtypes = [wintypes.HWND]
+    user32.IsZoomed.restype = wintypes.BOOL
+    user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.DefWindowProcW.restype = _LRESULT
+    user32.ReleaseCapture.argtypes = []
+    user32.ReleaseCapture.restype = wintypes.BOOL
 
     def _proc(h, msg, wp, lp):
         try:
@@ -1514,6 +1528,32 @@ def _install_custom_frame(root) -> bool:
     _FRAME_PROC, _FRAME_OLD_PROC = proc, old
     user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, _SWP_FRAMECHANGED)
     return True
+
+
+def _native_frame_loop(root, hit):
+    """无边框窗口的原生拖动/缩放入口（Electron / VS Code 等无边框窗口同款）：
+    在 Tk 的按下事件里 ReleaseCapture 后把 WM_NCLBUTTONDOWN 交给顶层窗口过程，
+    由 Windows 自己跑移动/缩放循环（DWM 合成、丝滑不掉帧、自带 Aero Snap 贴边与双击最大化），
+    Python/Tk 在这期间不再逐帧 geometry 重排。"""
+    try:
+        if sys.platform != "win32":
+            return False
+        hwnd = _frame_hwnd(root)
+        if not hwnd:
+            return False
+        user32 = ctypes.windll.user32
+        user32.ReleaseCapture.argtypes = []
+        user32.ReleaseCapture.restype = wintypes.BOOL
+        user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.PostMessageW.restype = wintypes.BOOL
+        user32.ReleaseCapture()
+        # 必须用 PostMessage 异步投递：若在 Tk 回调里同步 SendMessage 进入系统模态循环，
+        # Tcl 内部再回调 Python 会和 ctypes 释放的 GIL 冲突（Python 3.14 会直接崩）。
+        # 投递后立即返回 Tk 主循环，由 Tk 自己的消息泵进入原生移动/缩放循环
+        user32.PostMessageW(hwnd, _WM_NCLBUTTONDOWN, int(hit), 0)
+        return True
+    except Exception:
+        return False
 
 
 _TB_H = 36        # 自绘标题栏高度（px）
@@ -2475,6 +2515,8 @@ class _UpdateDialog:
                               highlightthickness=0, bd=0)
         self.head.pack(fill="x")
         self.head.bind("<Configure>", lambda _e: self._draw_head())
+        self.head.configure(cursor="arrow")
+        self.head.bind("<ButtonPress-1>", lambda _e: _native_frame_loop(self.top, _HTCAPTION))
 
         # 主体：状态行 + 进度条 + 下载明细（大小 / 百分比）
         body = tk.Frame(self.top, bg=P["bg"])
@@ -2682,6 +2724,8 @@ class _ConfigUI:
         self.status_var = tk.StringVar(value="")
         self._build()
         self._build_window_controls()
+        # 标题栏拖动 / 双击最大化 / 四边缩放：按下时交给 Windows 原生移动/缩放循环（同 Electron / VS Code 无边框窗口），
+        # 不再在 Tk 的 <B1-Motion> 里逐帧改 geometry 重排整窗，拖动丝滑不掉帧并自带 Aero Snap
         self._create_title_drag()
         self._create_resize_grips()
         # 先算完布局，再把原生标题栏裁掉：此时窗口尚未映射（withdraw 状态），
@@ -2850,20 +2894,14 @@ class _ConfigUI:
         for w in (self.side_glow, self.hero):
             w.configure(cursor="arrow")
             w.bind("<ButtonPress-1>", self._title_press)
-            w.bind("<B1-Motion>", self._title_motion)
-            w.bind("<ButtonRelease-1>", self._title_release)
             w.bind("<Double-Button-1>", self._title_double)
 
-    def _title_press(self, ev):
-        wx, wy, ww, wh = _frame_rect(self.root)
-        d = {
-            "sx": ev.x_root, "sy": ev.y_root,
-            "wx": wx, "wy": wy, "ww": ww, "wh": wh,
-            "from_max": self._is_maximized(), "moved": False,
-        }
-        d["offx"] = ev.x_root - d["wx"]
-        d["offy"] = ev.y_root - d["wy"]
-        self._drag = d
+    def _title_press(self, _ev):
+        # 按下即进入 Windows 原生移动循环：鼠标移动/贴边/Aero Snap 全部由系统合成，
+        # Tk 不再收到逐帧 <B1-Motion>，也就不存在 geometry 重排掉帧
+        self._drag = None
+        self._snap_zone = None
+        _native_frame_loop(self.root, _HTCAPTION)
 
     def _title_motion(self, ev):
         d = self._drag
@@ -3002,8 +3040,6 @@ class _ConfigUI:
             f._grip_name = name
             f._grip_kw = kw
             f.bind("<ButtonPress-1>", self._grip_press)
-            f.bind("<B1-Motion>", self._grip_motion)
-            f.bind("<ButtonRelease-1>", self._grip_release)
             self._grips.append(f)
         self._set_grips(not self._is_maximized())
 
@@ -3021,13 +3057,16 @@ class _ConfigUI:
     def _grip_press(self, ev):
         if self._is_maximized():
             return
-        f = ev.widget
-        gx, gy, gw, gh = _frame_rect(self.root)
-        self._grip = {
-            "name": f._grip_name, "sx": ev.x_root, "sy": ev.y_root,
-            "x": gx, "y": gy, "w": gw, "h": gh,
-            "minw": max(self._min_w, 320), "minh": max(self._min_h, 260),
-        }
+        hit = {
+            "tl": _HTTOPLEFT, "top_side": _HTTOP, "top_content": _HTTOP,
+            "left": _HTLEFT, "right": _HTRIGHT,
+            "bl": _HTBOTTOMLEFT, "bottom_side": _HTBOTTOM, "bottom_content": _HTBOTTOM,
+            "br": _HTBOTTOMRIGHT,
+        }.get(getattr(ev.widget, "_grip_name", ""))
+        if not hit:
+            return
+        self._grip = None
+        _native_frame_loop(self.root, hit)
 
     def _grip_motion(self, ev):
         d = getattr(self, "_grip", None)
@@ -3616,6 +3655,16 @@ class _ConfigUI:
         # 右上角自绘关闭按钮（窗口无系统标题栏，与主窗口、更新窗一致）
         btn_close = _DialogClose(top, top.destroy, bg=P["bg"])
         btn_close.place(relx=1.0, x=-8, y=8, anchor="ne")
+        # 顶部 44px 空白区可拖动（无边框弹窗与主窗口同一套原生移动循环）
+        def _dlg_press(ev):
+            if ev.widget is btn_close:
+                return
+            try:
+                if ev.y_root - top.winfo_rooty() < 44:
+                    _native_frame_loop(top, _HTCAPTION)
+            except tk.TclError:
+                pass
+        top.bind("<ButtonPress-1>", _dlg_press, add="+")
 
         # 按实际内容高度定尺寸（高 DPI 下文字变大也不会被裁切）
         top.update_idletasks()
