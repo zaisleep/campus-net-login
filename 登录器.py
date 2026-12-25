@@ -1844,6 +1844,9 @@ _U32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
 _U32.MonitorFromWindow.restype = wintypes.HANDLE
 _U32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_MONITORINFO)]
 _U32.GetMonitorInfoW.restype = wintypes.BOOL
+_U32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                              ctypes.c_int, ctypes.c_int, wintypes.UINT]
+_U32.SetWindowPos.restype = wintypes.BOOL
 
 _FRAMELESS = {}       # wrapper hwnd -> 状态（drag_h / resizable / border / exclude）
 _FRAMELESS_PROC = None  # 回调必须全局保活，防止被 GC
@@ -1940,6 +1943,8 @@ def _activate_frameless(win, drag_h=64, resizable=True, border=6):
         hwnd = int(win.wm_frame(), 16)
         if not hwnd:
             return None
+        if int(hwnd) in _FRAMELESS:      # 已处理过：直接返回原状态，避免二次子类化造成递归
+            return _FRAMELESS[int(hwnd)]
         if _FRAMELESS_PROC is None:
             _FRAMELESS_PROC = _WNDPROC(_frameless_proc_impl)
         st = {"drag_h": int(drag_h), "resizable": bool(resizable), "border": int(border),
@@ -1950,9 +1955,28 @@ def _activate_frameless(win, drag_h=64, resizable=True, border=6):
             return None
         st["old"] = old
         _FRAMELESS[int(hwnd)] = st
+        # 若窗口此前已被映射/算过边框，需要强制重算一次非客户区，标题栏才会立刻消失
+        _U32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, _SWP_FRAMECHANGED)
         return st
     except Exception:
         return None
+
+
+def _set_frameless_rect(win, x, y, w, h):
+    """给无边框顶层窗口设置精确外框（Tk 的 geometry 会额外叠加系统边框，导致弹窗偏大/偏移）"""
+    try:
+        hwnd = int(win.wm_frame(), 16)
+        if hwnd:
+            _U32.SetWindowPos(hwnd, 0, int(x), int(y), int(w), int(h),
+                              0x0004 | 0x0010 | 0x0020)  # NOZORDER|NOACTIVATE|FRAMECHANGED
+            return True
+    except Exception:
+        pass
+    try:
+        win.geometry("%dx%d+%d+%d" % (int(w), int(h), int(x), int(y)))
+    except Exception:
+        pass
+    return False
 
 
 def _frameless_exclude_widget(win, widget, pad=2):
@@ -2180,14 +2204,24 @@ def autostart_enabled():
 
 
 def _task_xml() -> str:
-    """读取当前计划任务 XML（schtasks 输出为 UTF-8）；不存在返回空串。"""
+    """读取当前计划任务 XML；不存在返回空串。
+    schtasks 输出是控制台 OEM 编码（中文路径为 GBK），按 UTF-8 解会把路径解成乱码，
+    导致 _task_matches_exe 恒为 False、每次启动都重复弹 UAC 重注册任务。"""
     try:
         r = _run_hidden(["schtasks", "/query", "/tn", _AUTOSTART_TASK, "/xml"], timeout=8)
-        if r.returncode == 0:
-            return (r.stdout or b"").decode("utf-8", "replace")
+        if r.returncode != 0:
+            return ""
+        raw = r.stdout or b""
+        if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+            return raw.decode("utf-16", "replace")
+        if raw[:3] == b"\xef\xbb\xbf":
+            return raw.decode("utf-8-sig", "replace")
+        try:
+            return raw.decode("oem")
+        except (UnicodeDecodeError, LookupError):
+            return raw.decode("mbcs", "replace")
     except Exception:
-        pass
-    return ""
+        return ""
 
 
 def _task_exe() -> str:
@@ -2227,9 +2261,13 @@ def autostart_is_high() -> bool:
 def _run_autostart_task() -> bool:
     """非管理员双击时：直接触发已注册的最高权限计划任务执行一次 --headless 检测。
     任务本身以最高权限运行，不需要再启动一个提权进程（免 UAC / 免重复提权）。
-    仅当任务存在、为最高权限、且指向当前 exe 时使用；否则返回 False 交给提权回退。"""
+    任务存在、为最高权限且登记的程序文件存在即可触发（即使从另一路径的副本打开也不重复提权）；
+    否则返回 False 交给提权回退。"""
     try:
-        if not autostart_enabled() or not autostart_is_high() or not _task_matches_exe():
+        if not autostart_enabled() or not autostart_is_high():
+            return False
+        target = _task_exe()
+        if not target or not os.path.exists(target):
             return False
         r = _run_hidden(["schtasks", "/run", "/tn", _AUTOSTART_TASK], timeout=10)
         return r.returncode == 0
@@ -2488,6 +2526,7 @@ class _UpdateDialog:
             y = (parent.winfo_screenheight() - h) // 3
         self.top.geometry("%dx%d+%d+%d" % (w, h, x, y))
         _activate_frameless(self.top, drag_h=self.HEAD_H, resizable=False)
+        _set_frameless_rect(self.top, x, y, w, h)
         self.top.deiconify()
         self.top.lift()
         # 窗口映射后再套系统外观：映射前 Tk 的外层 hwnd 还没定型，主题色设置会落空
@@ -3306,19 +3345,22 @@ class _ConfigUI:
         self.btn_test.pack(side="right", padx=(0, 8))
 
         # ---- 日志页 ----
+        # 底部按钮栏先打包并贴底：高 DPI 下日志文本框默认请求高度很大，若先打包日志区会把按钮挤到窗口外
+        log_btns = tk.Frame(self.page_log, bg=P["bg"])
+        log_btns.pack(side="bottom", fill="x", padx=22, pady=(12, 16))
+        self.btn_refresh = _RoundBtn(log_btns, "刷新", self._load_log, primary=False, width=76, height=30)
+        self.btn_refresh.pack(side="right")
+        self.btn_clear = _RoundBtn(log_btns, "清除日志", self._clear_log, primary=False, width=86, height=30)
+        self.btn_clear.pack(side="right", padx=(0, 8))
         log_area = tk.Frame(self.page_log, bg=P["bg"])
         log_area.pack(fill="both", expand=True, padx=22, pady=(14, 0))
         self.txt_log = tk.Text(log_area, bg=P["inp"], fg=P["txt"], font=("Consolas", 9),
-                               relief="flat", wrap="none", state="disabled",
+                               relief="flat", wrap="none", state="disabled", height=8,
                                padx=10, pady=8, highlightthickness=0, insertbackground=P["txt"])
         sb = _GlassScrollbar(log_area, command=self.txt_log.yview)
         self.txt_log.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         self.txt_log.pack(side="left", fill="both", expand=True)
-        log_btns = tk.Frame(self.page_log, bg=P["bg"])
-        log_btns.pack(fill="x", padx=22, pady=(12, 16))
-        self.btn_refresh = _RoundBtn(log_btns, "刷新", self._load_log, primary=False, width=76, height=30)
-        self.btn_refresh.pack(side="right")
 
         self._load_values()
         self._q = queue.Queue()
@@ -3359,6 +3401,18 @@ class _ConfigUI:
         self.txt_log.configure(state="disabled")
         self.txt_log.see("end")
         self._fit_log_window()
+
+    def _clear_log(self):
+        """清空日志（含自动轮转出的 .old 旧日志），并在新日志里留一条记录"""
+        try:
+            for p in (_LOG, _LOG + ".old"):
+                if os.path.exists(p):
+                    os.remove(p)
+        except OSError as e:
+            self.status_var.set("清除日志失败：%s" % e)
+            return
+        log("日志已清空")
+        self._load_log()
 
     def _fit_log_window(self):
         """日志自适应：窗口只调大不调小；按最近日志行的真实像素宽调整，避免老日志超长行把窗口撑满屏"""
@@ -3539,10 +3593,10 @@ class _ConfigUI:
     def _ask_uninstall(self):
         """弹出确认窗（跟随系统明暗与 DPI 缩放），确认后执行卸载"""
         top = tk.Toplevel(self.root)
+        top.withdraw()
         top.title("卸载")
         top.configure(bg=P["bg"])
         top.transient(self.root)
-        top.grab_set()
         top.resizable(False, False)
         w = int(420 * self._scale * 0.75)
         top.protocol("WM_DELETE_WINDOW", top.destroy)
@@ -3559,12 +3613,24 @@ class _ConfigUI:
         _RoundBtn(btns, "确认卸载", lambda: (top.destroy(), self._do_uninstall()),
                   danger=True, width=120, height=34).pack(side="left")
 
+        # 右上角自绘关闭按钮（窗口无系统标题栏，与主窗口、更新窗一致）
+        btn_close = _DialogClose(top, top.destroy, bg=P["bg"])
+        btn_close.place(relx=1.0, x=-8, y=8, anchor="ne")
+
         # 按实际内容高度定尺寸（高 DPI 下文字变大也不会被裁切）
         top.update_idletasks()
         h = top.winfo_reqheight()
         x = self.root.winfo_rootx() + (self.root.winfo_width() - w) // 2
         y = self.root.winfo_rooty() + (self.root.winfo_height() - h) // 2
         top.geometry("%dx%d+%d+%d" % (w, h, max(x, 0), max(y, 0)))
+        _activate_frameless(top, drag_h=44, resizable=False)
+        _set_frameless_rect(top, max(x, 0), max(y, 0), w, h)
+        top.deiconify()
+        top.lift()
+        try:
+            top.grab_set()
+        except tk.TclError:
+            pass
 
         # 映射后再套标题栏配色 / 圆角（与主窗口、更新窗一致）
         def _style():
@@ -3575,7 +3641,9 @@ class _ConfigUI:
             except tk.TclError:
                 pass
         top.after(40, _style)
+        top.after(40, lambda: _frameless_exclude_widget(top, btn_close))
         top.after(220, _style)
+        top.after(240, lambda: _frameless_exclude_widget(top, btn_close))
 
     def _do_uninstall(self):
         """执行卸载：清计划任务 + 清数据 → 生成删除 exe 的批处理 → 退出"""
@@ -3771,6 +3839,32 @@ def run_config_gui():
     root.mainloop()
 
 
+_HEADLESS_MUTEX = None
+
+
+def _acquire_headless_mutex() -> bool:
+    """静默检测进程单实例互斥：多个触发源（联网事件 / 睡眠唤醒 / 双击）同时命中时只跑一份，避免重复登录与日志重复。"""
+    global _HEADLESS_MUTEX
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        h = k32.CreateMutexW(None, False, "Local\\CampusLoginHeadlessRun")
+        err = ctypes.get_last_error()
+        if not h:
+            return True   # 创建失败不阻塞正常登录
+        if err == 183:    # ERROR_ALREADY_EXISTS：已有检测在跑
+            try:
+                k32.CloseHandle(h)
+            except Exception:
+                pass
+            return False
+        _HEADLESS_MUTEX = h
+        return True
+    except Exception:
+        return True
+
+
 def main():
     load_config()
     args = sys.argv[1:]
@@ -3813,6 +3907,10 @@ def main():
         # GUI 路径：后台注册/升级任务（非管理员且权限不足时弹一次 UAC），不阻塞界面
         threading.Thread(target=_ensure_autostart_interactive, daemon=True).start()
         run_config_gui()
+        return
+
+    # 静默检测互斥：联网事件 / 睡眠唤醒 / 双击可能同时触发，避免多个实例并发重复登录、重复开关 WiFi
+    if headless and not _acquire_headless_mutex():
         return
 
     # 2) 双击启动（已配置凭据、非 headless）且非管理员：
