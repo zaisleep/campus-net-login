@@ -675,43 +675,50 @@ def stage_update(new_exe: str, target_exe: str, restart_args=("--config",)) -> b
 
 
 def login() -> bool:
-    try:
-        ch = get_challenge()
-        token = ch["challenge"]
-        ip = ch.get("client_ip") or ch.get("online_ip") or ""
-        if not ip or not token:
+    # sign_error 多为并发登录 / challenge 被顶掉导致的瞬时失败：换新 challenge 重试一次，不把中间失败写进日志
+    for attempt in range(2):
+        try:
+            ch = get_challenge()
+            token = ch["challenge"]
+            ip = ch.get("client_ip") or ch.get("online_ip") or ""
+            if not ip or not token:
+                return False
+            username_full = full_username()
+            acid = str(cfg.get("ac_id", "1"))
+            hmd5 = hmac.new(token.encode("utf-8"), cfg["password"].encode("utf-8"), hashlib.md5).hexdigest()
+            info = build_info(username_full, cfg["password"], ip, acid, token)
+            s = token + username_full + token + hmd5 + token + str(cfg.get("type", "1")) + token + ip \
+                + token + "200" + token + str(cfg.get("client_type", "1")) + token + info
+            chksum = hashlib.sha1(s.encode("utf-8")).hexdigest()
+            params = {
+                "action": "login", "username": username_full, "password": "{MD5}" + hmd5,
+                "os": "Windows 10", "name": "Windows", "nas_ip": "", "double_stack": "0",
+                "chksum": chksum, "info": info, "ac_id": acid, "ip": ip,
+                "n": "200", "type": str(cfg.get("type", "1")),
+                "client_type": str(cfg.get("client_type", "1")),
+                "captchaId": "", "captchaVal": "", "mac": "", "callback": "jQuery",
+            }
+            url = portal_base() + "/cgi-bin/srun_portal?" + urllib.parse.urlencode(params)
+            res = parse_jsonp(http_get(url, 8))
+            if res.get("error") == "ok":
+                if res.get("suc_msg") == "ip_already_online_error":
+                    log("已在线，无需重复登录（IP: %s）" % ip)
+                else:
+                    log("登录成功（%s）" % res.get("suc_msg", "login_ok"))
+                return True
+            err = res.get("error")
+            if err == "sign_error" and attempt == 0:
+                time.sleep(0.5)
+                continue
+            log("登录失败：%s" % (res.get("error_msg") or err))
             return False
-        username_full = full_username()
-        acid = str(cfg.get("ac_id", "1"))
-        hmd5 = hmac.new(token.encode("utf-8"), cfg["password"].encode("utf-8"), hashlib.md5).hexdigest()
-        info = build_info(username_full, cfg["password"], ip, acid, token)
-        s = token + username_full + token + hmd5 + token + str(cfg.get("type", "1")) + token + ip \
-            + token + "200" + token + str(cfg.get("client_type", "1")) + token + info
-        chksum = hashlib.sha1(s.encode("utf-8")).hexdigest()
-        params = {
-            "action": "login", "username": username_full, "password": "{MD5}" + hmd5,
-            "os": "Windows 10", "name": "Windows", "nas_ip": "", "double_stack": "0",
-            "chksum": chksum, "info": info, "ac_id": acid, "ip": ip,
-            "n": "200", "type": str(cfg.get("type", "1")),
-            "client_type": str(cfg.get("client_type", "1")),
-            "captchaId": "", "captchaVal": "", "mac": "", "callback": "jQuery",
-        }
-        url = portal_base() + "/cgi-bin/srun_portal?" + urllib.parse.urlencode(params)
-        res = parse_jsonp(http_get(url, 8))
-        if res.get("error") == "ok":
-            if res.get("suc_msg") == "ip_already_online_error":
-                log("已在线，无需重复登录（IP: %s）" % ip)
+        except Exception as e:
+            if _is_link_down(e):
+                log("登录失败：本地链路不可达")
             else:
-                log("登录成功（%s）" % res.get("suc_msg", "login_ok"))
-            return True
-        log("登录失败：%s" % (res.get("error_msg") or res.get("error")))
-        return False
-    except Exception as e:
-        if _is_link_down(e):
-            log("登录失败：本地链路不可达")
-        else:
-            log("登录失败：%s" % e)
-        return False
+                log("登录失败：%s" % e)
+            return False
+    return False
 
 
 # ============ 系统优化（网卡节能关闭，提权执行） ============
@@ -1051,8 +1058,59 @@ def needs_login() -> bool:
     return not is_online()
 
 
+_ONLINE_MUTEX = None
+
+
+def _acquire_online_mutex(wait_sec: float = 45.0) -> bool:
+    """跨进程互斥：计划任务与界面「测试连接」共用，避免并发 get_challenge 互相顶掉触发 sign_error。"""
+    global _ONLINE_MUTEX
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        deadline = time.time() + wait_sec
+        while True:
+            h = k32.CreateMutexW(None, False, "Local\\CampusLoginOnlineRun")
+            err = ctypes.get_last_error()
+            if not h:
+                return True   # 创建失败不阻塞正常连接
+            if err != 183:    # 非 ERROR_ALREADY_EXISTS：本进程持有
+                _ONLINE_MUTEX = h
+                return True
+            k32.CloseHandle(h)
+            if time.time() >= deadline:
+                return False
+            time.sleep(0.25)
+    except Exception:
+        return True
+
+
+def _release_online_mutex() -> None:
+    global _ONLINE_MUTEX
+    h, _ONLINE_MUTEX = _ONLINE_MUTEX, None
+    if not h:
+        return
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle(h)
+    except Exception:
+        pass
+
+
 def ensure_online() -> str:
-    """确保当前在线，返回本次结果文案。"""
+    """确保当前在线（同一时间只允许一个检测/登录流程，避免并发互踢），返回本次结果文案。"""
+    if not _acquire_online_mutex():
+        log("已有连接检测在执行，跳过本次重复连接")
+        return "已有连接检测在执行，请稍候"
+    try:
+        return _ensure_online_locked()
+    finally:
+        _release_online_mutex()
+
+
+def _ensure_online_locked() -> str:
     global _BIND_IP
     _BIND_IP = ""
     prefer_wifi = cfg.get("prefer") == "wifi"
