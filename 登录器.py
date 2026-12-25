@@ -48,7 +48,7 @@ from tkinter import ttk
 
 # ============ 目录与默认配置 ============
 APP_NAME = "登录器"
-APP_VERSION = "1.4.2"
+APP_VERSION = "1.5.0"
 GITHUB_OWNER = "zaisleep"   # GitHub 用户名（更新检查用）
 GITHUB_REPO = "campus-net-login"
 _BASE_DIR = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
@@ -78,6 +78,19 @@ def log(msg: str):
             f.write(line + "\n")
     except OSError:
         pass
+
+
+# ============ 子进程统一隐藏控制台窗口 ============
+# 本程序是 --noconsole 的 GUI 程序，但调用 schtasks / netsh / powershell 等控制台程序时
+# 不加 CREATE_NO_WINDOW 会短暂闪出黑窗口；统一用这个常量，避免“打开 exe 闪几个黑框”。
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+
+def _run_hidden(args, timeout=15, **kw):
+    """静默运行控制台命令（不闪黑窗），默认捕获输出。"""
+    kw.setdefault("capture_output", True)
+    kw.setdefault("creationflags", _CREATE_NO_WINDOW)
+    return subprocess.run(args, timeout=timeout, **kw)
 
 
 # ============ 本地加密（DPAPI） ============
@@ -712,7 +725,8 @@ def run_sysopt() -> str:
 
     def sh(cmd):
         try:
-            r = subprocess.run(cmd, capture_output=True, timeout=30, shell=True)
+            r = subprocess.run(cmd, capture_output=True, timeout=30, shell=True,
+                               creationflags=_CREATE_NO_WINDOW)
             return r.returncode == 0
         except Exception:
             return False
@@ -1356,6 +1370,156 @@ def _hex_mix(c1, c2, t):
     return "#%02X%02X%02X" % tuple(round(x + (y - x) * t) for x, y in zip(a, b))
 
 
+# ============ 自绘标题栏：去掉原生标题栏（保留系统阴影 / 圆角 / 任务栏 / 最大化动画） ============
+_WM_NCCALCSIZE = 0x0083
+_WM_GETMINMAXINFO = 0x0024
+_GWLP_WNDPROC = -4
+_SWP_FRAMECHANGED = 0x0020 | 0x0002 | 0x0004 | 0x0001  # FRAMECHANGED|NOSIZE|NOMOVE|NOZORDER
+_LRESULT = ctypes.c_ssize_t
+_WNDPROC_T = ctypes.WINFUNCTYPE(_LRESULT, wintypes.HWND, wintypes.UINT,
+                                wintypes.WPARAM, wintypes.LPARAM)
+
+
+class _NCCALCSIZE_PARAMS(ctypes.Structure):
+    _fields_ = [("rgrc", wintypes.RECT * 3), ("lppos", ctypes.c_void_p)]
+
+
+class _MINMAXINFO(ctypes.Structure):
+    _fields_ = [("ptReserved", wintypes.POINT), ("ptMaxSize", wintypes.POINT),
+                ("ptMaxPosition", wintypes.POINT), ("ptMinTrackSize", wintypes.POINT),
+                ("ptMaxTrackSize", wintypes.POINT)]
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+
+_FRAME_PROC = None       # WNDPROC 回调必须全局保活，防止被 GC 后窗口回调失效
+_FRAME_OLD_PROC = None
+
+
+def _frame_hwnd(root):
+    try:
+        hwnd = int(root.wm_frame(), 16)
+        if hwnd:
+            return hwnd
+    except Exception:
+        pass
+    try:
+        return ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id()
+    except Exception:
+        return 0
+
+
+def _frame_extents():
+    """Tk 给原生顶层窗口额外算上的系统边框尺寸 (fx, fy)：无边框后 root.geometry 仍会按它放大，
+    所以需要精确外框尺寸时先减掉（宽高）或直接用 SetWindowPos 校正。"""
+    try:
+        r = wintypes.RECT(0, 0, 0, 0)
+        ctypes.windll.user32.AdjustWindowRectEx(ctypes.byref(r), 0x00CF0000, False, 0)
+        return r.right - r.left, r.bottom - r.top
+    except Exception:
+        return 0, 0
+
+
+def _frame_rect(root):
+    """顶层窗口在屏幕上的真实矩形 (x, y, w, h)（裁掉原生标题栏后即可见区域）"""
+    try:
+        hwnd = _frame_hwnd(root)
+        r = wintypes.RECT()
+        ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(r))
+        return r.left, r.top, r.right - r.left, r.bottom - r.top
+    except Exception:
+        return root.winfo_rootx(), root.winfo_rooty(), root.winfo_width(), root.winfo_height()
+
+
+def _monitor_rects(hmon):
+    """返回 (显示器全区域, 工作区)，均为 (l, t, r, b)；失败返回 (None, None)"""
+    try:
+        mi = _MONITORINFO()
+        mi.cbSize = ctypes.sizeof(_MONITORINFO)
+        if not ctypes.windll.user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            return None, None
+        m = (mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom)
+        w = (mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom)
+        return m, w
+    except Exception:
+        return None, None
+
+
+def _work_rect_for_window(hwnd):
+    try:
+        hmon = ctypes.windll.user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+        return _monitor_rects(hmon)[1]
+    except Exception:
+        return None
+
+
+def _work_rect_for_point(x, y):
+    try:
+        hmon = ctypes.windll.user32.MonitorFromPoint(wintypes.POINT(int(x), int(y)), 2)
+        return _monitor_rects(hmon)[1]
+    except Exception:
+        return None
+
+
+def _install_custom_frame(root) -> bool:
+    """裁掉 Tk 顶层窗口的原生标题栏（WM_NCCALCSIZE 返回 0）：内容区从窗口最上沿开始铺，
+    窗口仍是系统原生框架（阴影、Win11 圆角、任务栏、最小化动画照常）；最大化时把客户区
+    限制在显示器工作区，不遮挡任务栏。其余消息全部交还 Tk 原窗口过程。"""
+    global _FRAME_PROC, _FRAME_OLD_PROC
+    if sys.platform != "win32" or _FRAME_PROC is not None:
+        return False
+    user32 = ctypes.windll.user32
+    hwnd = _frame_hwnd(root)
+    if not hwnd:
+        return False
+    user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+    user32.SetWindowLongPtrW.restype = ctypes.c_void_p
+    user32.CallWindowProcW.argtypes = [ctypes.c_void_p, wintypes.HWND, wintypes.UINT,
+                                       wintypes.WPARAM, wintypes.LPARAM]
+    user32.CallWindowProcW.restype = _LRESULT
+
+    def _proc(h, msg, wp, lp):
+        try:
+            if msg == _WM_NCCALCSIZE and wp:
+                if user32.IsZoomed(h):
+                    hmon = user32.MonitorFromWindow(h, 2)
+                    wr = _monitor_rects(hmon)[1]
+                    if wr:
+                        p = ctypes.cast(lp, ctypes.POINTER(_NCCALCSIZE_PARAMS)).contents
+                        p.rgrc[0].left, p.rgrc[0].top = wr[0], wr[1]
+                        p.rgrc[0].right, p.rgrc[0].bottom = wr[2], wr[3]
+                return 0
+            if msg == _WM_GETMINMAXINFO:
+                res = user32.CallWindowProcW(_FRAME_OLD_PROC, h, msg, wp, lp)
+                hmon = user32.MonitorFromWindow(h, 2)
+                mr, wr = _monitor_rects(hmon)
+                if mr and wr:
+                    mi = ctypes.cast(lp, ctypes.POINTER(_MINMAXINFO)).contents
+                    mi.ptMaxPosition.x = wr[0] - mr[0]
+                    mi.ptMaxPosition.y = wr[1] - mr[1]
+                    mi.ptMaxSize.x = wr[2] - wr[0]
+                    mi.ptMaxSize.y = wr[3] - wr[1]
+                return res
+        except Exception:
+            pass
+        return user32.CallWindowProcW(_FRAME_OLD_PROC, h, msg, wp, lp)
+
+    proc = _WNDPROC_T(_proc)
+    old = user32.SetWindowLongPtrW(hwnd, _GWLP_WNDPROC, ctypes.cast(proc, ctypes.c_void_p))
+    if not old:
+        return False
+    _FRAME_PROC, _FRAME_OLD_PROC = proc, old
+    user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, _SWP_FRAMECHANGED)
+    return True
+
+
+_TB_H = 36        # 自绘标题栏高度（px）
+_TB_BTN_W = 46    # 窗口控制按钮宽度（高 = 标题栏高度）
+
+
 def _round_rect(cv, x1, y1, x2, y2, r, **kw):
     """在 Canvas 上画圆角矩形（arc + rectangle 组合）"""
     cv.create_arc(x1, y1, x1 + 2 * r, y1 + 2 * r, start=90, extent=90, outline="",
@@ -1636,6 +1800,297 @@ def _blend_hex(c1, c2, t):
     return "#%02X%02X%02X" % tuple(round(x + (y - x) * t) for x, y in zip(a, b))
 
 
+# ============ 无边框窗口 + 自绘标题栏（仿豆包 / 网易云） ============
+# 思路：保留系统窗口样式（WS_CAPTION/WS_THICKFRAME），仅拦截 WM_NCCALCSIZE 让客户区铺满整窗，
+# 再拦截 WM_NCHITTEST 把顶部区域当作系统标题栏 —— 这样原生贴边分屏、双击最大化、拖拽、阴影、
+# Win11 圆角、任务栏按钮全部保留，界面上却没有那条系统标题栏。
+_WM_NCCALCSIZE = 0x0083
+_WM_NCHITTEST = 0x0084
+_WM_NCDESTROY = 0x0082
+_HTCLIENT, _HTCAPTION = 1, 2
+_HTLEFT, _HTRIGHT, _HTTOP, _HTTOPLEFT, _HTTOPRIGHT = 10, 11, 12, 13, 14
+_HTBOTTOM, _HTBOTTOMLEFT, _HTBOTTOMRIGHT = 15, 16, 17
+_GWLP_WNDPROC = -4
+_WINBTN_CELL = 42
+_WINBTN_H = 30
+_WINBTN_W = _WINBTN_CELL * 3
+
+
+class _NCCALCSIZE_PARAMS(ctypes.Structure):
+    _fields_ = [("rgrc", wintypes.RECT * 3), ("lppos", ctypes.c_void_p)]
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+
+_WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT,
+                              wintypes.WPARAM, wintypes.LPARAM)
+_U32 = ctypes.windll.user32
+_U32.CallWindowProcW.restype = ctypes.c_ssize_t
+_U32.CallWindowProcW.argtypes = [ctypes.c_void_p, wintypes.HWND, wintypes.UINT,
+                                 wintypes.WPARAM, wintypes.LPARAM]
+_U32.DefWindowProcW.restype = ctypes.c_ssize_t
+_U32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+_U32.SetWindowLongPtrW.restype = ctypes.c_void_p
+_U32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+_U32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+_U32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+_U32.ScreenToClient.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+_U32.IsZoomed.argtypes = [wintypes.HWND]
+_U32.IsZoomed.restype = wintypes.BOOL
+_U32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+_U32.MonitorFromWindow.restype = wintypes.HANDLE
+_U32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_MONITORINFO)]
+_U32.GetMonitorInfoW.restype = wintypes.BOOL
+
+_FRAMELESS = {}       # wrapper hwnd -> 状态（drag_h / resizable / border / exclude）
+_FRAMELESS_PROC = None  # 回调必须全局保活，防止被 GC
+
+
+def _frameless_hittest(hwnd, lparam, st):
+    x = ctypes.c_short(lparam & 0xFFFF).value
+    y = ctypes.c_short((lparam >> 16) & 0xFFFF).value
+    pt = wintypes.POINT(x, y)
+    _U32.ScreenToClient(hwnd, ctypes.byref(pt))
+    rc = wintypes.RECT()
+    _U32.GetClientRect(hwnd, ctypes.byref(rc))
+    w, h = rc.right, rc.bottom
+    if w <= 0 or h <= 0:
+        return None
+    zoomed = bool(_U32.IsZoomed(hwnd))
+    if st.get("resizable", True) and not zoomed:
+        b = int(st.get("border", 6))
+        left, right = pt.x < b, pt.x >= w - b
+        top, bottom = pt.y < b, pt.y >= h - b
+        if top and left:
+            return _HTTOPLEFT
+        if top and right:
+            return _HTTOPRIGHT
+        if bottom and left:
+            return _HTBOTTOMLEFT
+        if bottom and right:
+            return _HTBOTTOMRIGHT
+        if left:
+            return _HTLEFT
+        if right:
+            return _HTRIGHT
+        if top:
+            return _HTTOP
+        if bottom:
+            return _HTBOTTOM
+    if st.get("drag_h", 0) and pt.y < int(st["drag_h"]):
+        for r in st.get("exclude", ()):
+            if r[0] <= pt.x < r[2] and r[1] <= pt.y < r[3]:
+                return _HTCLIENT  # 右上角窗口按钮区域：交给 Tk 处理点击
+        return _HTCAPTION
+    return None
+
+
+def _frameless_proc_impl(hwnd, msg, wp, lp):
+    st = _FRAMELESS.get(int(hwnd or 0))
+    try:
+        if st is not None:
+            if msg == _WM_NCCALCSIZE:
+                if wp:
+                    # 最大化时客户区铺满显示器工作区，避免无边框后盖住任务栏/超出屏幕
+                    if _U32.IsZoomed(hwnd):
+                        params = ctypes.cast(lp, ctypes.POINTER(_NCCALCSIZE_PARAMS))
+                        mon = _U32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+                        mi = _MONITORINFO()
+                        mi.cbSize = ctypes.sizeof(_MONITORINFO)
+                        if _U32.GetMonitorInfoW(mon, ctypes.byref(mi)):
+                            params.contents.rgrc[0] = mi.rcWork
+                    return 0
+                rc = wintypes.RECT()
+                if _U32.GetWindowRect(hwnd, ctypes.byref(rc)):
+                    ctypes.cast(lp, ctypes.POINTER(wintypes.RECT)).contents = rc
+                return 0
+            if msg == _WM_NCHITTEST:
+                res = _frameless_hittest(hwnd, lp, st)
+                if res is not None:
+                    return res
+            if msg == _WM_NCDESTROY:
+                old = st.get("old")
+                r = (_U32.CallWindowProcW(old, hwnd, msg, wp, lp) if old
+                     else _U32.DefWindowProcW(hwnd, msg, wp, lp))
+                _FRAMELESS.pop(int(hwnd), None)
+                return r
+        old = st.get("old") if st else None
+        if old:
+            return _U32.CallWindowProcW(old, hwnd, msg, wp, lp)
+        return _U32.DefWindowProcW(hwnd, msg, wp, lp)
+    except Exception:
+        try:
+            old = (st or {}).get("old")
+            if old:
+                return _U32.CallWindowProcW(old, hwnd, msg, wp, lp)
+        except Exception:
+            pass
+        return 0
+
+
+def _activate_frameless(win, drag_h=64, resizable=True, border=6):
+    """把 Tk 顶层窗口（Tk/Toplevel）变成「无系统标题栏、顶部自绘可拖拽」样式。
+    返回状态 dict（用于后续更新 exclude 区域），失败返回 None（不影响原窗口使用）。"""
+    global _FRAMELESS_PROC
+    try:
+        win.update_idletasks()
+        hwnd = int(win.wm_frame(), 16)
+        if not hwnd:
+            return None
+        if _FRAMELESS_PROC is None:
+            _FRAMELESS_PROC = _WNDPROC(_frameless_proc_impl)
+        st = {"drag_h": int(drag_h), "resizable": bool(resizable), "border": int(border),
+              "exclude": [], "proc": _FRAMELESS_PROC}
+        old = _U32.SetWindowLongPtrW(hwnd, _GWLP_WNDPROC,
+                                     ctypes.cast(_FRAMELESS_PROC, ctypes.c_void_p))
+        if not old:
+            return None
+        st["old"] = old
+        _FRAMELESS[int(hwnd)] = st
+        return st
+    except Exception:
+        return None
+
+
+def _frameless_exclude_widget(win, widget, pad=2):
+    """把某个控件所在矩形登记为「可点击区」，顶部拖拽热区在这里不拦截鼠标。"""
+    try:
+        win.update_idletasks()
+        st = _FRAMELESS.get(int(win.wm_frame(), 16))
+        if not st:
+            return
+        x1 = widget.winfo_rootx() - win.winfo_rootx() - pad
+        y1 = widget.winfo_rooty() - win.winfo_rooty() - pad
+        x2 = x1 + widget.winfo_width() + 2 * pad
+        y2 = y1 + widget.winfo_height() + 2 * pad
+        st["exclude"] = [(x1, y1, x2, y2)]
+    except Exception:
+        pass
+
+
+def _draw_logo_mark(cv, x, y, size, tags=None):
+    """应用标志：圆角方块里一个粗体 D（深色主题白底黑 D，浅色主题黑底白 D）。"""
+    r = max(5, int(size * 0.28))
+    _round_rect(cv, x, y, x + size, y + size, r, fill=P["acc"])
+    cv.create_text(x + size / 2.0, y + size / 2.0 + 1, text="D", fill=P["acc_fg"],
+                   font=(FONT, max(8, int(size * 0.58)), "bold"), tags=tags)
+
+
+class _WindowControls(tk.Canvas):
+    """右上角自绘窗口按钮：最小化 / 最大化（还原）/ 关闭，细线图标 + 悬停底色。"""
+
+    def __init__(self, parent, on_min, on_max, on_close, bg):
+        super().__init__(parent, width=_WINBTN_W, height=_WINBTN_H, bg=bg,
+                         highlightthickness=0, bd=0)
+        self._on_min, self._on_max, self._on_close = on_min, on_max, on_close
+        self._hover = -1
+        self._maximized = False
+        self.bind("<Motion>", self._motion)
+        self.bind("<Leave>", self._leave)
+        self.bind("<Button-1>", self._click)
+        self._draw()
+
+    def set_maximized(self, on: bool):
+        on = bool(on)
+        if on != self._maximized:
+            self._maximized = on
+            self._draw()
+
+    def _idx(self, x):
+        i = int(x // _WINBTN_CELL)
+        return i if 0 <= i < 3 else -1
+
+    def _motion(self, e):
+        i = self._idx(e.x)
+        if i != self._hover:
+            self._hover = i
+            self.configure(cursor="hand2" if i >= 0 else "arrow")
+            self._draw()
+
+    def _leave(self, _e):
+        if self._hover != -1:
+            self._hover = -1
+            self.configure(cursor="arrow")
+            self._draw()
+
+    def _click(self, e):
+        i = self._idx(e.x)
+        if i == 0:
+            self._on_min()
+        elif i == 1:
+            self._on_max()
+        elif i == 2:
+            self._on_close()
+
+    def _draw(self, *_):
+        cv = self
+        cv.delete("all")
+        cy = _WINBTN_H // 2
+        for i in range(3):
+            cx = i * _WINBTN_CELL + _WINBTN_CELL // 2
+            hovered = (self._hover == i)
+            fill = None
+            fg = P["txt"]
+            if hovered:
+                if i == 2:
+                    fill = "#C42B1C"
+                    fg = "#FFFFFF"
+                else:
+                    fill = P["btn_f"]
+            if fill:
+                _round_rect(cv, i * _WINBTN_CELL + 4, 3, (i + 1) * _WINBTN_CELL - 4,
+                            _WINBTN_H - 3, 7, fill=fill)
+            if i == 0:  # 最小化：一条细横线
+                cv.create_line(cx - 5, cy, cx + 5, cy, fill=fg, width=1.5, capstyle="round")
+            elif i == 1:  # 最大化 / 还原
+                if self._maximized:
+                    cv.create_rectangle(cx - 2, cy - 5, cx + 5, cy + 2,
+                                        outline=fg, width=1.4, fill=P["bg"] if self._hover != i else P["btn_f"])
+                    cv.create_rectangle(cx - 5, cy - 2, cx + 2, cy + 5,
+                                        outline=fg, width=1.4, fill=P["bg"] if self._hover != i else P["btn_f"])
+                else:
+                    cv.create_rectangle(cx - 5, cy - 5, cx + 5, cy + 5, outline=fg, width=1.4)
+            else:  # 关闭：×
+                cv.create_line(cx - 5, cy - 5, cx + 5, cy + 5, fill=fg, width=1.5, capstyle="round")
+                cv.create_line(cx + 5, cy - 5, cx - 5, cy + 5, fill=fg, width=1.5, capstyle="round")
+
+
+class _DialogClose(tk.Canvas):
+    """弹窗右上角自绘关闭按钮（细线 ×，悬停红底白叉）。"""
+
+    def __init__(self, parent, cmd, bg):
+        super().__init__(parent, width=36, height=28, bg=bg, highlightthickness=0, bd=0)
+        self._cmd = cmd
+        self._hover = False
+        self.bind("<Enter>", self._enter)
+        self.bind("<Leave>", self._leave)
+        self.bind("<Button-1>", lambda _e: self._cmd())
+        self._draw()
+
+    def _enter(self, _e):
+        self._hover = True
+        self.configure(cursor="hand2")
+        self._draw()
+
+    def _leave(self, _e):
+        self._hover = False
+        self.configure(cursor="arrow")
+        self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        w, h = 36, 28
+        if self._hover:
+            _round_rect(self, 3, 2, w - 3, h - 2, 7, fill="#C42B1C")
+        fg = "#FFFFFF" if self._hover else P["txt"]
+        cx, cy = w // 2, h // 2
+        self.create_line(cx - 4.5, cy - 4.5, cx + 4.5, cy + 4.5, fill=fg, width=1.4, capstyle="round")
+        self.create_line(cx + 4.5, cy - 4.5, cx - 4.5, cy + 4.5, fill=fg, width=1.4, capstyle="round")
+
+
 def _load_win_state():
     """读取记忆的窗口尺寸/位置（用户拖拽过的），返回 (w, h, x, y)，无记录时对应项为 0/None"""
     try:
@@ -1653,7 +2108,7 @@ _AUTOSTART_TASK = "校园网登录器"
 _AUTOSTART_XML = """<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>登录器：登录时、网络接通时触发一次。在线即退出，需要登录时登录一次。</Description>
+    <Description>登录器：登录时、网络接通时、睡眠唤醒时触发一次。在线即退出，需要登录时登录一次。</Description>
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
@@ -1663,6 +2118,10 @@ _AUTOSTART_XML = """<?xml version="1.0" encoding="UTF-16"?>
     <EventTrigger>
       <Enabled>true</Enabled>
       <Subscription>&lt;QueryList&gt;&lt;Query Id="0" Path="Microsoft-Windows-NetworkProfile/Operational"&gt;&lt;Select Path="Microsoft-Windows-NetworkProfile/Operational"&gt;*[System[(EventID=10000)]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
+    </EventTrigger>
+    <EventTrigger>
+      <Enabled>true</Enabled>
+      <Subscription>&lt;QueryList&gt;&lt;Query Id="1" Path="System"&gt;&lt;Select Path="System"&gt;*[System[Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and EventID=1]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
     </EventTrigger>
   </Triggers>
   <Principals>
@@ -1714,21 +2173,66 @@ def _autostart_cmd():
 def autostart_enabled():
     """查询「校园网登录器」计划任务是否存在"""
     try:
-        r = subprocess.run(["schtasks", "/query", "/tn", _AUTOSTART_TASK],
-                           capture_output=True, timeout=8)
+        r = _run_hidden(["schtasks", "/query", "/tn", _AUTOSTART_TASK], timeout=8)
         return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _task_xml() -> str:
+    """读取当前计划任务 XML（schtasks 输出为 UTF-8）；不存在返回空串。"""
+    try:
+        r = _run_hidden(["schtasks", "/query", "/tn", _AUTOSTART_TASK, "/xml"], timeout=8)
+        if r.returncode == 0:
+            return (r.stdout or b"").decode("utf-8", "replace")
+    except Exception:
+        pass
+    return ""
+
+
+def _task_exe() -> str:
+    """计划任务里登记的可执行文件路径（去掉外层引号）。"""
+    m = re.search(r"<Command>(.*?)</Command>", _task_xml(), re.S)
+    return m.group(1).strip().strip('"') if m else ""
+
+
+def _task_has_wake_trigger() -> bool:
+    """计划任务是否已包含「睡眠唤醒」事件触发器。"""
+    return "Power-Troubleshooter" in _task_xml()
+
+
+def _norm_path(p: str) -> str:
+    try:
+        return os.path.normcase(os.path.normpath(os.path.abspath(p))) if p else ""
+    except Exception:
+        return ""
+
+
+def _task_matches_exe() -> bool:
+    """计划任务指向的程序是否就是当前 exe（不是则无法复用任务免提权）。"""
+    try:
+        cur = sys.executable if getattr(sys, "frozen", False) else ""
+        if not cur:
+            return False
+        return bool(_task_exe()) and _norm_path(_task_exe()) == _norm_path(cur)
     except Exception:
         return False
 
 
 def autostart_is_high() -> bool:
     """计划任务是否以最高权限运行（决定后台能否自动开启 WiFi 无线电）。"""
+    return "HighestAvailable" in _task_xml()
+
+
+def _run_autostart_task() -> bool:
+    """非管理员双击时：直接触发已注册的最高权限计划任务执行一次 --headless 检测。
+    任务本身以最高权限运行，不需要再启动一个提权进程（免 UAC / 免重复提权）。
+    仅当任务存在、为最高权限、且指向当前 exe 时使用；否则返回 False 交给提权回退。"""
     try:
-        r = subprocess.run(["schtasks", "/query", "/tn", _AUTOSTART_TASK, "/xml"],
-                           capture_output=True, timeout=8)
-        if r.returncode != 0:
+        if not autostart_enabled() or not autostart_is_high() or not _task_matches_exe():
             return False
-        return b"HighestAvailable" in r.stdout
+        r = _run_hidden(["schtasks", "/run", "/tn", _AUTOSTART_TASK], timeout=10)
+        return r.returncode == 0
     except Exception:
         return False
 
@@ -1791,8 +2295,8 @@ def _register_autostart(cmd, args, user, runlevel) -> bool:
     with open(path, "w", encoding="utf-16") as f:
         f.write(xml)
     try:
-        r = subprocess.run(["schtasks", "/create", "/tn", _AUTOSTART_TASK,
-                            "/xml", path, "/f"], capture_output=True, timeout=20)
+        r = _run_hidden(["schtasks", "/create", "/tn", _AUTOSTART_TASK,
+                         "/xml", path, "/f"], timeout=20)
         return r.returncode == 0
     finally:
         try:
@@ -1810,13 +2314,12 @@ def autostart_set(enabled: bool):
                                os.environ.get("USERNAME", ""))
             # 管理员：直接注册最高权限任务（后台才能开启 WiFi 无线电）；失败回退普通权限
             if _is_admin() and _register_autostart(cmd, args, user, "HighestAvailable"):
-                return True, "已开启：开机 / 联网时自动检测并登录（含自动连接 WiFi）"
+                return True, "已开启：开机 / 联网 / 睡眠唤醒时自动检测并登录（含自动连接 WiFi）"
             if _register_autostart(cmd, args, user, "LeastPrivilege"):
-                return True, "已开启：开机 / 联网时自动检测并登录（管理员运行可解锁自动开 WiFi）"
+                return True, "已开启：开机 / 联网 / 睡眠唤醒时自动检测并登录（管理员运行可解锁自动开 WiFi）"
             return False, "注册失败，请以管理员身份运行本程序后再试"
         else:
-            r = subprocess.run(["schtasks", "/delete", "/tn", _AUTOSTART_TASK, "/f"],
-                               capture_output=True, timeout=20)
+            r = _run_hidden(["schtasks", "/delete", "/tn", _AUTOSTART_TASK, "/f"], timeout=20)
             if r.returncode != 0:
                 return False, "关闭失败，请以管理员身份运行本程序后再试"
             return True, "已关闭：不再自动登录"
@@ -1825,9 +2328,14 @@ def autostart_set(enabled: bool):
 
 
 def ensure_autostart():
-    """默认开启「开机自动连接」：任务不存在时注册；管理员运行且任务权限不足时升级为最高权限。"""
+    """默认开启「开机自动连接」：任务不存在时注册；管理员运行且任务权限不足 / 缺少唤醒触发器 /
+    路径不是当前 exe 时自动重注册为新版任务。"""
     try:
-        if not autostart_enabled() or (_is_admin() and not autostart_is_high()):
+        if not autostart_enabled():
+            autostart_set(True)
+            return
+        if _is_admin() and (not autostart_is_high() or not _task_has_wake_trigger()
+                            or not _task_matches_exe()):
             autostart_set(True)
     except Exception:
         pass
@@ -1836,9 +2344,14 @@ def ensure_autostart():
 def _ensure_autostart_interactive():
     """交互模式后台：注册任务（若不存在）+ 管理员升级 + 非管理员弹一次 UAC 解锁「自动开 WiFi」。"""
     try:
-        ensure_autostart()
-        if not _is_admin() and autostart_enabled() and not autostart_is_high():
-            _elevate_to_register()
+        if not autostart_enabled():
+            ensure_autostart()
+        need = (not autostart_is_high()) or (not _task_has_wake_trigger()) or (not _task_matches_exe())
+        if need:
+            if _is_admin():
+                autostart_set(True)
+            else:
+                _elevate_to_register()
     except Exception:
         pass
 
@@ -1847,8 +2360,7 @@ def uninstall_cleanup():
     """卸载清理：删除「校园网登录器」计划任务 + 清空数据目录。返回清理项列表（供日志）。"""
     done = []
     try:
-        r = subprocess.run(["schtasks", "/delete", "/tn", _AUTOSTART_TASK, "/f"],
-                           capture_output=True, timeout=15)
+        r = _run_hidden(["schtasks", "/delete", "/tn", _AUTOSTART_TASK, "/f"], timeout=15)
         done.append("计划任务" if r.returncode == 0 else "计划任务(不存在)")
     except Exception:
         pass
@@ -1955,6 +2467,10 @@ class _UpdateDialog:
                                     width=108, height=34)
         self.btn_cancel.pack(side="right")
 
+        # 右上角自绘关闭按钮（窗口无系统标题栏）
+        self.btn_close = _DialogClose(self.top, self._cancel, bg=P["bg"])
+        self.btn_close.place(relx=1.0, x=-10, y=10, anchor="ne")
+
         # 居中加入父窗口
         self.top.update_idletasks()
         w = self.W
@@ -1971,11 +2487,14 @@ class _UpdateDialog:
             x = (parent.winfo_screenwidth() - w) // 2
             y = (parent.winfo_screenheight() - h) // 3
         self.top.geometry("%dx%d+%d+%d" % (w, h, x, y))
+        _activate_frameless(self.top, drag_h=self.HEAD_H, resizable=False)
         self.top.deiconify()
         self.top.lift()
         # 窗口映射后再套系统外观：映射前 Tk 的外层 hwnd 还没定型，主题色设置会落空
         self.top.after(30, self._apply_native_style)
+        self.top.after(40, lambda: _frameless_exclude_widget(self.top, self.btn_close))
         self.top.after(220, self._apply_native_style)
+        self.top.after(240, lambda: _frameless_exclude_widget(self.top, self.btn_close))
 
     def _apply_native_style(self):
         try:
@@ -2085,34 +2604,56 @@ class _ConfigUI:
         # 窗口尺寸记忆：优先用上次用户拖拽的尺寸，超屏/过小时回退默认
         self._user_w = self._user_h = None
         self._auto_w = self._auto_h = 0
+        self._normal_rect = None      # 最大化前的普通窗口矩形 (x, y, w, h)
+        self._maximized_flag = False
+        self._drag = None             # 标题栏拖动状态
+        self._snap_prev = None        # 贴边分屏的预览浮层
+        self._snap_zone = None
+        self._grips = []              # 无边框窗口的边缘/角落缩放手柄
+        self._tb_ctl = None           # 右上角窗口控制按钮画布
+        self._tb_hover = None
         saved_w, saved_h, saved_x, saved_y = _load_win_state()
-        min_w = int(480 * self._scale * 0.75)
-        min_h = int(410 * self._scale * 0.75)
+        zf = self._scale * 0.75
+        self._frame_fx, self._frame_fy = _frame_extents()
+        min_w = int(480 * zf)
+        min_h = int(410 * zf)
+        self._min_w, self._min_h = min_w, min_h
         if (min_w <= saved_w <= root.winfo_screenwidth()
                 and min_h <= saved_h <= root.winfo_screenheight()):
-            self._geom_abs(saved_w, saved_h)
+            w, h = saved_w, saved_h
         else:
-            self._geom(560, 440)
-        # 位置记忆：与当前屏幕有可见交叠才恢复，否则居中（防显示器变化后窗口跑到屏幕外）
-        # 注意：窗口映射前 Windows 会忽略位置请求，需等窗口显示后再设置
+            w, h = int(560 * zf), int(440 * zf)
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        # 位置记忆：与当前屏幕有可见交叠才恢复，否则居中偏上（QQ/微信登录窗习惯；防显示器变化后窗口跑到屏幕外）
         if (saved_x is not None and saved_y is not None
-                and saved_x < root.winfo_screenwidth() - 80
-                and saved_y < root.winfo_screenheight() - 60
-                and saved_x + self._auto_w > 80 and saved_y + self._auto_h > 60):
-            root.after(50, lambda: root.geometry("+%d+%d" % (saved_x, saved_y)))
+                and saved_x < sw - 80 and saved_y < sh - 60
+                and saved_x + w > 80 and saved_y + h > 60):
+            x, y = int(saved_x), int(saved_y)
         else:
-            self._center()
+            x, y = max(0, (sw - w) // 2), max(0, (sh - h) // 3)
+        self._auto_w, self._auto_h = w, h
+        root.geometry("%dx%d" % (w, h))
+        # 窗口尚未映射：此时 Tk 的最小尺寸会被系统边框额外放大，先减掉边框；映射前用原生接口定好外框
+        root.minsize(max(1, min_w - self._frame_fx), max(1, min_h - self._frame_fy))
         root.resizable(True, True)
-        root.minsize(min_w, min_h)
         root.protocol("WM_DELETE_WINDOW", self._on_close)
         root.bind("<Configure>", self._on_resize)
         _set_titlebar_dark(root, _THEME == "dark")
 
         self.status_var = tk.StringVar(value="")
         self._build()
+        self._build_window_controls()
+        self._create_title_drag()
+        self._create_resize_grips()
+        # 先算完布局，再把原生标题栏裁掉：此时窗口尚未映射（withdraw 状态），
+        # 设好精确外框后映射出来就是自绘标题栏，不会闪系统灰条，也不会被 Tk 多加一圈边框
+        self.root.update_idletasks()
+        _install_custom_frame(self.root)
+        self._set_outer_rect(x, y, w, h)
+        self.root.update_idletasks()
+        self._sync_frame_state()
         self.root.after(50, lambda: _apply_round_corner(self.root))
-        # 标题栏配色：窗口映射前 wm_frame 句柄尚未定型，DWM 属性会落空，
-        # 映射后再补两次（与更新进度窗 _apply_native_style 一致），保证深色主题下标题栏也是纯黑
+        # DWM 圆角/描边配色：窗口映射前 wm_frame 句柄尚未定型，映射后再补两次
         self.root.after(80, self._refresh_titlebar)
         self.root.after(280, self._refresh_titlebar)
 
@@ -2123,16 +2664,375 @@ class _ConfigUI:
         except tk.TclError:
             pass
 
-    def _center(self):
-        """窗口打开时屏幕居中偏上（QQ/微信登录窗的默认位置习惯）"""
-        self.root.update_idletasks()
-        w, h = self.root.winfo_width(), self.root.winfo_height()
-        x = max(0, (self.root.winfo_screenwidth() - w) // 2)
-        y = max(0, (self.root.winfo_screenheight() - h) // 3)
-        self.root.geometry("%dx%d+%d+%d" % (w, h, x, y))
+    def _set_outer_rect(self, x, y, w, h):
+        """用原生 SetWindowPos 设置精确外框（Tk 的 geometry 会把系统边框叠加上去）"""
+        try:
+            hwnd = _frame_hwnd(self.root)
+            if hwnd:
+                ctypes.windll.user32.SetWindowPos(
+                    hwnd, 0, int(x), int(y), int(w), int(h), 0x0004 | 0x0010 | 0x0020)
+        except Exception:
+            pass
+
+    def _live_rect(self, x, y, w, h):
+        """拖动 / 缩放过程中的实时定位：宽度减掉 Tk 多算的系统边框，外框即所见尺寸"""
+        self._auto_w, self._auto_h = w, h
+        # 接近整屏高度时 Tk 的 geometry 会把系统边框叠成 +26px，改用原生接口精确设置
+        if int(h) > self.root.winfo_screenheight() - 100:
+            self._apply_rect(x, y, w, h)
+            return
+        self.root.geometry("%dx%d+%d+%d" % (max(1, int(w - self._frame_fx)), int(h), int(x), int(y)))
+
+    def _apply_rect(self, x, y, w, h):
+        """精确设置窗口外框（贴边分屏 / 最大化还原用）：先让 Tk 移好位置，再用原生接口校正宽高"""
+        self._auto_w, self._auto_h = w, h
+        try:
+            self.root.geometry("+%d+%d" % (int(x), int(y)))
+            self.root.update()
+            self._set_outer_rect(x, y, w, h)
+            self.root.update_idletasks()
+        except tk.TclError:
+            pass
+
+    def _is_maximized(self):
+        try:
+            return self.root.state() == "zoomed"
+        except tk.TclError:
+            return False
+
+    def _sync_frame_state(self, *_):
+        """最大化/还原状态变化时：刷新右上角按钮图标、隐藏/恢复边缘缩放手柄"""
+        try:
+            maxed = self._is_maximized()
+        except tk.TclError:
+            return
+        if maxed != self._maximized_flag:
+            self._maximized_flag = maxed
+            self._tb_draw()
+            self._set_grips(not maxed)
+
+    def _parse_geometry(self, spec=None):
+        """当前窗口真实外框 (x, y, w, h)"""
+        return _frame_rect(self.root)
+
+    def _toggle_max(self, *_):
+        """最大化 / 还原（系统原生最大化：任务栏、动画、圆角、阴影照常）"""
+        if self._is_maximized():
+            rect = self._normal_rect or self._parse_geometry()
+            self.root.state("normal")
+            self.root.update_idletasks()
+            if rect:
+                x, y, w, h = rect
+                self._apply_rect(x, y, w, h)
+                self._normal_rect = None
+        else:
+            cur = self._parse_geometry()
+            if cur:
+                self._normal_rect = cur
+            self.root.state("zoomed")
+        self.root.after(20, self._sync_frame_state)
+
+    # ---- 右上角自绘窗口控制按钮（最小化 / 最大化·还原 / 关闭） ----
+    def _build_window_controls(self):
+        c = tk.Canvas(self.root, width=_TB_BTN_W * 3, height=_TB_H, bg=P["bg"],
+                      highlightthickness=0, bd=0)
+        c.place(relx=1.0, x=-_TB_BTN_W * 3, y=0, width=_TB_BTN_W * 3, height=_TB_H)
+        c.tk.call("raise", c._w)   # Canvas.lift 是抬画布元素，这里要抬控件本身
+        self._tb_ctl = c
+        c.bind("<Motion>", self._tb_motion)
+        c.bind("<Leave>", self._tb_leave)
+        c.bind("<ButtonRelease-1>", self._tb_click)
+        self._tb_draw()
+
+    def _tb_draw(self):
+        c = self._tb_ctl
+        if c is None:
+            return
+        try:
+            c.delete("all")
+        except tk.TclError:
+            return
+        bw, bh = _TB_BTN_W, _TB_H
+        cy = bh // 2
+        hov = self._tb_hover
+        if hov in (0, 1):
+            c.create_rectangle(hov * bw, 0, (hov + 1) * bw, bh, fill=P["btn_f"], outline="")
+        elif hov == 2:
+            c.create_rectangle(2 * bw, 0, 3 * bw, bh, fill="#E81123", outline="")
+        fg = P["txt"]
+        # 最小化：短横线
+        cx = bw // 2
+        c.create_line(cx - 5, cy, cx + 5, cy, fill=fg, width=1)
+        # 最大化 / 还原：方框 / 叠放两框
+        cx = bw + bw // 2
+        if self._maximized_flag:
+            c.create_rectangle(cx - 6, cy - 3, cx + 2, cy + 5, outline=fg, width=1)
+            c.create_line(cx - 4, cy - 5, cx + 4, cy - 5, fill=fg, width=1)
+            c.create_line(cx + 4, cy - 5, cx + 4, cy + 3, fill=fg, width=1)
+        else:
+            c.create_rectangle(cx - 5, cy - 5, cx + 5, cy + 5, outline=fg, width=1)
+        # 关闭：叉号（悬停红底白字，与 Windows 一致）
+        cx = 2 * bw + bw // 2
+        ccol = "#FFFFFF" if hov == 2 else fg
+        c.create_line(cx - 5, cy - 5, cx + 5, cy + 5, fill=ccol, width=1)
+        c.create_line(cx + 5, cy - 5, cx - 5, cy + 5, fill=ccol, width=1)
+
+    def _tb_index(self, ev):
+        try:
+            i = int(ev.x // _TB_BTN_W)
+        except Exception:
+            return None
+        return i if 0 <= i < 3 else None
+
+    def _tb_motion(self, ev):
+        i = self._tb_index(ev)
+        if i != self._tb_hover:
+            self._tb_hover = i
+            self._tb_draw()
+
+    def _tb_leave(self, _ev=None):
+        if self._tb_hover is not None:
+            self._tb_hover = None
+            self._tb_draw()
+
+    def _tb_click(self, ev):
+        i = self._tb_index(ev)
+        if i == 0:
+            self.root.iconify()
+        elif i == 1:
+            self._toggle_max()
+        elif i == 2:
+            self._on_close()
+
+    # ---- 标题栏拖动 / 双击最大化 / 贴边分屏 ----
+    def _create_title_drag(self):
+        """拖动区：左侧栏顶部（D 图标 + 登录器）和右侧 hero 整块；
+        窗口控制按钮是独立画布、状态胶囊是子画布，各自接自己的点击，不受影响"""
+        for w in (self.side_glow, self.hero):
+            w.configure(cursor="arrow")
+            w.bind("<ButtonPress-1>", self._title_press)
+            w.bind("<B1-Motion>", self._title_motion)
+            w.bind("<ButtonRelease-1>", self._title_release)
+            w.bind("<Double-Button-1>", self._title_double)
+
+    def _title_press(self, ev):
+        wx, wy, ww, wh = _frame_rect(self.root)
+        d = {
+            "sx": ev.x_root, "sy": ev.y_root,
+            "wx": wx, "wy": wy, "ww": ww, "wh": wh,
+            "from_max": self._is_maximized(), "moved": False,
+        }
+        d["offx"] = ev.x_root - d["wx"]
+        d["offy"] = ev.y_root - d["wy"]
+        self._drag = d
+
+    def _title_motion(self, ev):
+        d = self._drag
+        if not d:
+            return
+        if not d["moved"]:
+            if abs(ev.x_root - d["sx"]) < 3 and abs(ev.y_root - d["sy"]) < 3:
+                return
+            d["moved"] = True
+        if d["from_max"]:
+            # 最大化状态下拖动：先还原成普通尺寸，光标按横向比例落在标题栏上（与 Windows 一致）
+            work = _work_rect_for_point(ev.x_root, ev.y_root)
+            nw = self._user_w or int(560 * self._scale * 0.75)
+            nh = self._user_h or int(440 * self._scale * 0.75)
+            if self._normal_rect:
+                nw, nh = self._normal_rect[2], self._normal_rect[3]
+            frac = 0.5
+            if work:
+                ww = work[2] - work[0]
+                if ww > 0:
+                    frac = min(1.0, max(0.0, (ev.x_root - work[0]) / ww))
+            nx = ev.x_root - int(nw * frac)
+            ny = max(work[1] if work else 0, ev.y_root - _TB_H // 2)
+            self.root.state("normal")
+            self._apply_rect(nx, ny, nw, nh)
+            d["from_max"] = False
+            d["wx"], d["wy"], d["ww"], d["wh"] = nx, ny, nw, nh
+            d["offx"], d["offy"] = ev.x_root - nx, ev.y_root - ny
+            self.root.after(20, self._sync_frame_state)
+        nx = ev.x_root - d["offx"]
+        ny = ev.y_root - d["offy"]
+        self._live_rect(nx, ny, d["ww"], d["wh"])
+        self._update_snap_preview(ev.x_root, ev.y_root)
+
+    def _title_release(self, ev):
+        d = self._drag
+        self._drag = None
+        zone = self._snap_zone
+        self._hide_snap_preview()
+        if not d or not d["moved"] or not zone:
+            return
+        work = _work_rect_for_point(ev.x_root, ev.y_root)
+        if not work:
+            return
+        cur = self._parse_geometry()
+        if cur and not self._is_maximized():
+            self._normal_rect = cur
+        x0, y0, x1, y1 = work
+        ww, wh = x1 - x0, y1 - y0
+        if zone == "max":
+            self.root.state("zoomed")
+        elif zone == "left":
+            self._apply_rect(x0, y0, ww // 2, wh)
+            self._user_w, self._user_h = ww // 2, wh
+        elif zone == "right":
+            rw = ww - ww // 2
+            self._apply_rect(x0 + ww // 2, y0, rw, wh)
+            self._user_w, self._user_h = rw, wh
+        self.root.after(20, self._sync_frame_state)
+
+    def _title_double(self, _ev):
+        self._drag = None
+        self._hide_snap_preview()
+        self._toggle_max()
+
+    def _ensure_snap_preview(self):
+        if self._snap_prev is not None:
+            return self._snap_prev
+        try:
+            w = tk.Toplevel(self.root)
+            w.withdraw()
+            w.overrideredirect(True)
+            w.attributes("-topmost", True)
+            w.attributes("-alpha", 0.28)
+            w.configure(bg="#FFFFFF" if _THEME == "dark" else "#111111")
+            self._snap_prev = w
+        except tk.TclError:
+            self._snap_prev = None
+        return self._snap_prev
+
+    def _update_snap_preview(self, px, py):
+        """拖到屏幕顶部 / 左右边缘时显示半透明落点预览"""
+        work = _work_rect_for_point(px, py)
+        if not work:
+            return
+        x0, y0, x1, y1 = work
+        ww, wh = x1 - x0, y1 - y0
+        zone, rect = None, None
+        if py <= y0 + 3:
+            zone, rect = "max", (x0, y0, ww, wh)
+        elif px <= x0 + 3:
+            zone, rect = "left", (x0, y0, ww // 2, wh)
+        elif px >= x1 - 4:
+            zone, rect = "right", (x0 + ww // 2, y0, ww - ww // 2, wh)
+        if zone is None:
+            self._hide_snap_preview()
+            return
+        self._snap_zone = zone
+        prev = self._ensure_snap_preview()
+        if prev is None:
+            return
+        try:
+            prev.geometry("%dx%d+%d+%d" % rect)
+            prev.deiconify()
+            prev.lift()
+        except tk.TclError:
+            pass
+
+    def _hide_snap_preview(self):
+        self._snap_zone = None
+        if self._snap_prev is not None:
+            try:
+                self._snap_prev.withdraw()
+            except tk.TclError:
+                pass
+
+    # ---- 无边框后的边缘 / 角落缩放（隐形手柄，底色与所在区域一致） ----
+    def _create_resize_grips(self):
+        S = 132   # 侧栏宽度
+        g = 5     # 边宽
+        c = 9     # 角宽
+        B3 = _TB_BTN_W * 3
+        specs = [
+            ("tl", dict(x=0, y=0, width=c, height=c), "size_nw_se", P["side"]),
+            ("top_side", dict(x=c, y=0, width=S - c, height=g), "size_ns", P["side"]),
+            ("top_content", dict(x=S, y=0, relwidth=1.0, width=-(S + B3 + c), height=g), "size_ns", P["bg"]),
+            ("left", dict(x=0, y=c, width=g, relheight=1.0, height=-2 * c), "size_we", P["side"]),
+            ("right", dict(relx=1.0, x=-g, y=_TB_H, width=g, relheight=1.0, height=-(_TB_H + c)), "size_we", P["bg"]),
+            ("bl", dict(x=0, rely=1.0, y=-c, width=c, height=c), "size_ne_sw", P["side"]),
+            ("bottom_side", dict(x=c, rely=1.0, y=-g, width=S - c, height=g), "size_ns", P["side"]),
+            ("bottom_content", dict(x=S, rely=1.0, y=-g, relwidth=1.0, width=-(S + c), height=g), "size_ns", P["bg"]),
+            ("br", dict(relx=1.0, x=-c, rely=1.0, y=-c, width=c, height=c), "size_nw_se", P["bg"]),
+        ]
+        for name, kw, cursor, bg in specs:
+            f = tk.Frame(self.root, bg=bg, highlightthickness=0, bd=0, cursor=cursor)
+            f._grip_name = name
+            f._grip_kw = kw
+            f.bind("<ButtonPress-1>", self._grip_press)
+            f.bind("<B1-Motion>", self._grip_motion)
+            f.bind("<ButtonRelease-1>", self._grip_release)
+            self._grips.append(f)
+        self._set_grips(not self._is_maximized())
+
+    def _set_grips(self, visible):
+        for f in self._grips:
+            try:
+                if visible:
+                    f.place(**f._grip_kw)
+                    f.lift()
+                else:
+                    f.place_forget()
+            except tk.TclError:
+                pass
+
+    def _grip_press(self, ev):
+        if self._is_maximized():
+            return
+        f = ev.widget
+        gx, gy, gw, gh = _frame_rect(self.root)
+        self._grip = {
+            "name": f._grip_name, "sx": ev.x_root, "sy": ev.y_root,
+            "x": gx, "y": gy, "w": gw, "h": gh,
+            "minw": max(self._min_w, 320), "minh": max(self._min_h, 260),
+        }
+
+    def _grip_motion(self, ev):
+        d = getattr(self, "_grip", None)
+        if not d:
+            return
+        name = d["name"]
+        dx = ev.x_root - d["sx"]
+        dy = ev.y_root - d["sy"]
+        x, y, w, h = d["x"], d["y"], d["w"], d["h"]
+        if name in ("br", "right"):
+            w = d["w"] + dx
+        if name in ("bl", "bottom_side", "bottom_content", "br"):
+            h = d["h"] + dy
+        if name in ("tl", "bl", "left"):
+            w = d["w"] - dx
+            if w < d["minw"]:
+                w = d["minw"]
+                x = d["x"] + (d["w"] - w)
+            else:
+                x = d["x"] + dx
+        if name in ("tl", "top_side", "top_content"):
+            h = d["h"] - dy
+            if h < d["minh"]:
+                h = d["minh"]
+                y = d["y"] + (d["h"] - h)
+            else:
+                y = d["y"] + dy
+        w = max(w, d["minw"])
+        h = max(h, d["minh"])
+        # 接近整屏高度时 Tk 的 geometry 会按系统边框多算 26px，改用原生接口精确设置
+        if h > self.root.winfo_screenheight() - 100:
+            self._apply_rect(x, y, w, h)
+        else:
+            self._live_rect(x, y, w, h)
+
+    def _grip_release(self, _ev):
+        if getattr(self, "_grip", None):
+            self._grip = None
+            if not self._is_maximized():
+                _, _, gw, gh = _frame_rect(self.root)
+                self._user_w, self._user_h = gw, gh
 
     def _draw_hero(self, *_):
-        """内容区顶部标题栏（极简黑白：纯色底，无渐变光晕）"""
+        """内容区顶部标题栏（极简黑白：纯色底，无渐变光晕；上方 36px 是自绘标题栏拖动区）"""
         try:
             w = self.hero.winfo_width()
         except tk.TclError:
@@ -2142,46 +3042,61 @@ class _ConfigUI:
         self.hero.delete("hero")
         h = 80
         self.hero.create_line(0, h - 1, w, h - 1, fill=P["line"], tags="hero")
-        self.hero.create_text(22, h - 35, text=self._page_title, anchor="w", fill=P["txt"],
+        self.hero.create_text(22, h - 22, text=self._page_title, anchor="w", fill=P["txt"],
                               font=(FONT, 13, "bold"), tags="hero")
 
     def _draw_side_glow(self, *_):
-        """侧栏顶部画布（极简黑白：不画光晕，仅保留占位；分隔线由 1px 竖线控件负责）"""
+        """侧栏顶部：自绘标题栏左段，只放 D 图标和「登录器」"""
+        cv = self.side_glow
         try:
-            self.side_glow.delete("all")
+            cv.delete("all")
         except tk.TclError:
-            pass
+            return
+        cy = _TB_H // 2
+        s = 22
+        x0, y0 = 14, cy - s // 2
+        _round_rect(cv, x0, y0, x0 + s, y0 + s, 6, fill="#4A4A4A")
+        _round_rect(cv, x0 + 1, y0 + 1, x0 + s - 1, y0 + s - 1, 5, fill="#111111")
+        cv.create_text(x0 + s / 2, cy, text="D", fill="#FFFFFF", font=(FONT, 9, "bold"))
+        cv.create_text(44, cy, text=APP_NAME, anchor="w", fill=P["txt"],
+                       font=(FONT, 9, "bold"))
 
     def _geom(self, w, h):
         self._geom_abs(int(w * self._scale * 0.75), int(h * self._scale * 0.75))
 
     def _geom_abs(self, w, h):
-        self._auto_w, self._auto_h = w, h
-        self.root.geometry("%dx%d" % (w, h))
+        x, y, _, _ = _frame_rect(self.root)
+        self._live_rect(x, y, w, h)
 
     def _on_resize(self, ev):
-        """窗口尺寸变化：只有用户手动拖拽的才记为偏好（程序自动调整的不记）"""
+        """窗口尺寸变化：只有用户手动拖拽的才记为偏好（程序自动调整 / 最大化不算）"""
         if ev.widget is not self.root:
+            return
+        self._sync_frame_state()
+        if self._is_maximized():
             return
         if (ev.width, ev.height) != (self._auto_w, self._auto_h):
             self._user_w, self._user_h = ev.width, ev.height
 
     def _on_close(self):
-        """关闭前保存用户拖拽过的窗口尺寸与位置"""
+        """关闭前保存窗口尺寸与位置（最大化时保存的是还原后的普通窗口矩形）"""
         self._close_update_dialog()
         try:
             if getattr(self, "_poll_job", None):
                 self.root.after_cancel(self._poll_job)
         except Exception:
             pass
-        if self._user_w and self._user_h:
-            try:
+        if self._is_maximized() and self._normal_rect:
+            x, y, w, h = self._normal_rect
+        else:
+            x, y, w, h = _frame_rect(self.root)
+        try:
+            if w > 1 and h > 1:
                 os.makedirs(_DATA_DIR, exist_ok=True)
                 with open(_WIN_STATE, "w", encoding="utf-8") as f:
-                    json.dump({"w": self._user_w, "h": self._user_h,
-                               "x": self.root.winfo_x(), "y": self.root.winfo_y()}, f)
-            except OSError:
-                pass
+                    json.dump({"w": w, "h": h, "x": x, "y": y}, f)
+        except OSError:
+            pass
         self.root.destroy()
 
     def _label(self, parent, text):
@@ -2235,10 +3150,10 @@ class _ConfigUI:
         self.side_glow = tk.Canvas(side, bg=P["side"], highlightthickness=0, bd=0)
         self.side_glow.place(x=0, y=0, relwidth=1.0, height=80)
         self.side_glow.bind("<Configure>", self._draw_side_glow)
-        # 圆角矩形导航项（Logo 不再重复出现）
+        # 圆角矩形导航项（标题栏区域只放 D 图标和「登录器」，Logo 不重复出现）
         self._tabs = {}
         nav_top = tk.Frame(side, bg=P["side"])
-        nav_top.pack(fill="x", padx=10, pady=(88, 0))
+        nav_top.pack(fill="x", padx=10, pady=(48, 0))
         self._tabs["over"] = _RNav(nav_top, "概览", lambda: self._switch_tab("over"))
         self._tabs["over"].pack(fill="x", pady=(0, 6))
         self._tabs["log"] = _RNav(nav_top, "日志", lambda: self._switch_tab("log"))
@@ -2254,8 +3169,8 @@ class _ConfigUI:
         self.hero.pack(fill="x")
         self.hero.bind("<Configure>", self._draw_hero)
         self.capsule = tk.Canvas(self.hero, width=76, height=26, bg=P["inp"],
-                                 highlightthickness=0, bd=0)
-        self.capsule.place(relx=1.0, x=-88, y=22)
+                                 highlightthickness=0, bd=0, cursor="arrow")
+        self.capsule.place(relx=1.0, x=-88, y=45)
         self.capsule.create_text(48, 13, text="检测中", fill=P["txt"],
                                  font=(FONT, 8, "bold"))
 
@@ -2849,8 +3764,10 @@ def _set_window_icon(root):
 def run_config_gui():
     enable_dpi_awareness()
     root = tk.Tk()
+    root.withdraw()          # 先隐藏：装好布局和自绘标题栏后再显示，避免闪出系统标题栏
     _set_window_icon(root)
     _ConfigUI(root)
+    root.deiconify()
     root.mainloop()
 
 
@@ -2898,9 +3815,13 @@ def main():
         run_config_gui()
         return
 
-    # 2) 双击启动（已配置凭据、非 headless）且非管理员：弹一次 UAC，
+    # 2) 双击启动（已配置凭据、非 headless）且非管理员：
+    #    优先直接触发已注册的最高权限计划任务完成检测（免提权）；任务不可用时才弹一次 UAC，
     #    由最高权限的 --headless 子进程完成检测与 WiFi 开关（改无线电需要管理员权限）
     if (not headless) and (not _is_admin()):
+        if _run_autostart_task():
+            log("已通过计划任务在后台执行检测（无需重复提权）")
+            return
         if _elevate_headless():
             log("已请求管理员权限执行检测（请在 UAC 弹窗点「是」）")
             return
