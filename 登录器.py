@@ -1287,6 +1287,8 @@ _PALETTES = {
         "acc": "#FFFFFF", "acc_d": "#E6E6E6", "acc_p": "#CFCFCF", "acc_fg": "#000000",
         "btn": "#1A1A1A", "btn_f": "#262626", "btn_p": "#303030", "btn_txt": "#EDEDED",
         "ok": "#FFFFFF", "err": "#FF6B6B",
+        # 状态胶囊：在线绿 / 离线红（深色底用更柔亮、不过曝的绿红，避免刺眼）
+        "online": "#30D158", "offline": "#FF6B6B",
     },
     "light": {
         "bg": "#FFFFFF", "side": "#F7F7F7", "cap": "#F2F2F2", "side_act": "#EBEBEB",
@@ -1295,6 +1297,8 @@ _PALETTES = {
         "acc": "#111111", "acc_d": "#2B2B2B", "acc_p": "#3D3D3D", "acc_fg": "#FFFFFF",
         "btn": "#F2F2F2", "btn_f": "#E6E6E6", "btn_p": "#DADADA", "btn_txt": "#111111",
         "ok": "#111111", "err": "#DC2626",
+        # 状态胶囊：浅色底用略深一档的绿红，保证在浅灰胶囊上的可读性
+        "online": "#15803D", "offline": "#DC2626",
     },
 }
 
@@ -3249,7 +3253,7 @@ class _ConfigUI:
         self.capsule = tk.Canvas(self.hero, width=76, height=26, bg=P["inp"],
                                  highlightthickness=0, bd=0, cursor="arrow")
         self.capsule.place(relx=1.0, x=-88, y=45)
-        self.capsule.create_text(48, 13, text="检测中", fill=P["txt"],
+        self.capsule.create_text(48, 13, text="检测中", fill=P["muted"],
                                  font=(FONT, 8, "bold"))
 
         # 面板容器
@@ -3553,10 +3557,10 @@ class _ConfigUI:
         self.card_isp_v.set(_DOMAIN_TO_CN.get(cfg.get("domain", ""), cfg.get("domain", "") or "—"))
         self.card_state_v.set("已认证" if online else ("未认证" if kind else "—"))
         self.capsule.delete("all")
-        color = P["ok"] if online else (P["err"] if kind else P["dim"])
+        color = P["online"] if online else P["offline"]
         self.capsule.create_oval(8, 6, 18, 16, fill=color, outline="")
         self.capsule.create_oval(8, 6, 18, 16, fill="", outline=color, width=1)
-        self.capsule.create_text(48, 13, text=("在线" if online else "离线"), fill=P["txt"],
+        self.capsule.create_text(48, 13, text=("在线" if online else "离线"), fill=color,
                                  font=(FONT, 8, "bold"))
 
     def _on_domain_pick(self, _evt=None):
