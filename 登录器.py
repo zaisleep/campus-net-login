@@ -4180,12 +4180,10 @@ class _ConfigUI:
         tk.Label(grid, text="详细诊断日志", bg=P["bg"], fg=P["muted"],
                  font=(FONT, 9)).grid(row=2, column=1, sticky="w", pady=(6, 3), padx=(0, 8))
         self.btn_verbose = tk.Button(
-            grid, text="已关闭", relief="flat", font=(FONT, 9), cursor="hand2",
-            borderwidth=0, pady=5, command=self._toggle_verbose)
-        self.btn_verbose.grid(row=3, column=1, sticky="ew", padx=(0, 8))
-        self.btn_verbose.bind("<Enter>", lambda _e: self._verbose_hover(True), add="+")
-        self.btn_verbose.bind("<Leave>", lambda _e: self._verbose_hover(False), add="+")
-        self._verbose_hovering = False
+            grid, text="已关闭", relief="flat", bg=P["btn"],
+            activebackground=P["btn_f"], fg=P["btn_txt"], activeforeground=P["btn_txt"],
+            font=(FONT, 9), cursor="hand2", borderwidth=0, pady=6, command=self._toggle_verbose)
+        self.btn_verbose.grid(row=3, column=1, sticky="ew", padx=(0, 8), ipady=0)
         self._refresh_verbose_btn()
 
         row3 = tk.Frame(self.adv_frame, bg=P["bg"])
@@ -4202,10 +4200,6 @@ class _ConfigUI:
             activebackground=P["btn_f"], fg=P["btn_txt"], activeforeground=P["btn_txt"],
             font=(FONT, 9), cursor="hand2", command=self._run_opt, borderwidth=0, pady=6)
         self.btn_opt.grid(row=1, column=1, sticky="ew", padx=(6, 0))
-        # 状态提醒紧跟在「一键系统优化」按钮正下方、左边缘与按钮对齐（不落在左侧输入框下方）
-        self.lbl_opt = tk.Label(row3, text="", bg=P["bg"], justify="left",
-                                fg=P["muted"], font=(FONT, 8), wraplength=320)
-        self.lbl_opt.grid(row=2, column=1, sticky="w", padx=(6, 0), pady=(4, 0))
 
         # ---- 高级设置：卸载 ----
         self.btn_uninst = tk.Button(
@@ -4471,26 +4465,18 @@ class _ConfigUI:
         self.cmb_prefer.set("无线网络优先" if cfg.get("prefer") == "wifi" else "有线网络优先")
         self.var_verbose.set(bool(cfg.get("verbose_log", False)))
         self._refresh_verbose_btn()
-        if sysopt_done():
-            self.lbl_opt.configure(text="已执行过系统优化", fg=P["muted"])
+        self._refresh_sysopt_btn()
+
+    def _refresh_sysopt_btn(self):
+        """执行过系统优化后直接覆盖按钮文字，不再另加说明文本。"""
+        self.btn_opt.configure(text=("已执行过系统优化" if sysopt_done() else "一键系统优化"))
 
     def _refresh_verbose_btn(self):
-        """刷新详细诊断日志按钮：开启为亮色实心按钮「已开启」，关闭为普通深色按钮「已关闭」。"""
+        """刷新详细诊断日志按钮：配色与「一键系统优化」完全一致，仅用文字区分状态。"""
         on = bool(self.var_verbose.get())
-        self.btn_verbose.configure(text=("已开启" if on else "已关闭"))
-        self._verbose_hover(self._verbose_hovering)
-
-    def _verbose_hover(self, entering):
-        self._verbose_hovering = entering
-        on = bool(self.var_verbose.get())
-        if on:
-            bg = P["acc_d"] if entering else P["acc"]
-            self.btn_verbose.configure(bg=bg, activebackground=P["acc_p"],
-                                       fg=P["acc_fg"], activeforeground=P["acc_fg"])
-        else:
-            bg = P["btn_f"] if entering else P["btn"]
-            self.btn_verbose.configure(bg=bg, activebackground=P["btn_p"],
-                                       fg=P["btn_txt"], activeforeground=P["btn_txt"])
+        self.btn_verbose.configure(
+            text=("已开启" if on else "已关闭"), bg=P["btn"], activebackground=P["btn_f"],
+            fg=P["btn_txt"], activeforeground=P["btn_txt"])
 
     def _toggle_verbose(self, _evt=None):
         """点击按钮切换并立即生效保存（无需再点底部保存）。"""
@@ -4507,15 +4493,28 @@ class _ConfigUI:
             return
         self._opting = True
         try:
-            self.lbl_opt.configure(text="正在请求管理员权限，请在弹窗中确认", fg=P["muted"])
+            self.status_var.set("正在请求管理员权限，请在弹窗中确认")
             self.root.update_idletasks()
             if request_sysopt():
-                self.lbl_opt.configure(
-                    text="已发出优化请求，执行结果见日志", fg=P["muted"])
+                self.status_var.set("已发出优化请求，完成后按钮状态自动更新")
+                self._sysopt_poll_left = 45  # 最多跟踪 90 秒，完成后按钮文字变为「已执行过系统优化」
+                self.root.after(2000, self._poll_sysopt_mark)
             else:
-                self.lbl_opt.configure(text="请求失败，请以管理员身份运行后重试", fg=P["err"])
+                self.status_var.set("请求失败，请以管理员身份运行后重试")
         finally:
             self._opting = False
+
+    def _poll_sysopt_mark(self):
+        if sysopt_done():
+            self._refresh_sysopt_btn()
+            self.status_var.set("系统优化已完成")
+            return
+        self._sysopt_poll_left = getattr(self, "_sysopt_poll_left", 0) - 1
+        if self._sysopt_poll_left > 0:
+            try:
+                self.root.after(2000, self._poll_sysopt_mark)
+            except tk.TclError:
+                pass
 
     def _ask_uninstall(self):
         """弹出确认窗（跟随系统明暗与 DPI 缩放），确认后执行卸载"""
