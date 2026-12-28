@@ -71,13 +71,17 @@ cfg = {"username": "", "domain": "@dxwx", "portal": PORTAL,
        "wifi_ssid": "SWPU-EDU"}     # 既无有线又无无线时自动连接的校园网 WiFi
 
 
+_LOG_LOCK = threading.Lock()  # 后台状态线程 / 连接线程 / headless 主线程会并发写日志，加锁防止轮转与写入竞态
+
+
 def log(msg: str):
     line = time.strftime("[%Y-%m-%d %H:%M:%S] ") + msg
     try:
-        if os.path.exists(_LOG) and os.path.getsize(_LOG) > 512 * 1024:
-            os.replace(_LOG, _LOG + ".old")
-        with open(_LOG, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+        with _LOG_LOCK:
+            if os.path.exists(_LOG) and os.path.getsize(_LOG) > 512 * 1024:
+                os.replace(_LOG, _LOG + ".old")
+            with open(_LOG, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
     except OSError:
         pass
 
@@ -647,7 +651,17 @@ def check_latest(owner: str, repo: str, timeout: float = 8.0):
             resp = conn.getresponse()
             if resp.status != 200:
                 return None
-            data = json.loads(resp.read(20000).decode("utf-8", "replace"))
+            # 完整读取响应体：assets 字段位于 JSON 末尾，若按固定字节截断，长 Release 说明会导致
+            # JSON 解析失败而查不到更新（上限 2MB 兜底，正常 Release 只有几十 KB）
+            buf = b""
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                if len(buf) > 2 * 1024 * 1024:
+                    break
+            data = json.loads(buf.decode("utf-8", "replace"))
         finally:
             conn.close()
         assets = []
@@ -2781,8 +2795,11 @@ def _clear_task_stamp() -> None:
 def _task_needs_update(info: dict) -> bool:
     if not info["exists"] or not info["is_high"] or not info["has_wake"] or not info["has_disconnect"]:
         return True
-    cur = sys.executable if getattr(sys, "frozen", False) else ""
-    if cur and (not info["exe_norm"] or info["exe_norm"] != _norm_path(cur)):
+    # 只有计划任务指向的 exe 已不存在时才需要重注册（防止任务指向被删除的文件）。
+    # 不因「从另一个副本/位置打开」就重注册——用户可能在项目目录、发布目录、安装目录各有同版本 exe，
+    # 若每次从不同位置打开都把任务改指过去，会来回重注册、且删掉某目录后任务就失效。
+    target = info["exe"]
+    if target and not os.path.exists(target):
         return True
     return False
 
@@ -4467,8 +4484,10 @@ def _acquire_headless_mutex() -> bool:
         h = k32.CreateMutexW(None, False, "Local\\CampusLoginHeadlessRun")
         err = ctypes.get_last_error()
         if not h:
-            return True   # 创建失败不阻塞正常登录
-        if err in (183, 5):  # 已存在（或高权限进程持有）→ 已有检测在跑
+            # CreateMutexW 返回 NULL：err==5(ERROR_ACCESS_DENIED) 表示互斥体由更高权限/他人持有，
+            # 视为已有检测在跑应退出；其它创建失败（如资源不足）才放行继续，避免阻塞正常登录。
+            return False if err == 5 else True
+        if err == 183:  # ERROR_ALREADY_EXISTS：已有实例在跑
             try:
                 k32.CloseHandle(h)
             except Exception:
