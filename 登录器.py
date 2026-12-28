@@ -2650,12 +2650,13 @@ def _norm_path(p: str) -> str:
 
 
 def _task_matches_exe() -> bool:
-    """计划任务指向的程序是否就是当前 exe（不是则无法复用任务免提权）。"""
+    """计划任务指向的程序是否就是当前 exe（只读一次 XML）。"""
     try:
         cur = sys.executable if getattr(sys, "frozen", False) else ""
         if not cur:
             return False
-        return bool(_task_exe()) and _norm_path(_task_exe()) == _norm_path(cur)
+        info = _parse_task_xml(_task_xml())
+        return bool(info["exe_norm"]) and info["exe_norm"] == _norm_path(cur)
     except Exception:
         return False
 
@@ -2665,19 +2666,114 @@ def autostart_is_high() -> bool:
     return "HighestAvailable" in _task_xml()
 
 
-def _run_autostart_task() -> bool:
-    """非管理员双击时：直接触发已注册的最高权限计划任务执行一次 --headless 检测。
-    任务本身以最高权限运行，不需要再启动一个提权进程（免 UAC / 免重复提权）。
-    任务存在、为最高权限且登记的程序文件存在即可触发（即使从另一路径的副本打开也不重复提权）；
-    否则返回 False 交给提权回退。"""
+def _task_stamp_path() -> str:
+    return os.path.join(_DATA_DIR, "task_verify.json")
+
+
+def _expected_task_target() -> str:
+    return _norm_path(_autostart_cmd()[0])
+
+
+def _parse_task_xml(xml: str) -> dict:
+    """从一份 XML 文本里一次性解析全部字段，避免反复启动 schtasks /query /xml 子进程"""
+    info = {"exists": bool(xml), "is_high": False, "has_wake": False,
+            "has_disconnect": False, "exe": "", "exe_norm": ""}
+    if not xml:
+        return info
+    m = re.search(r"<Command>(.*?)</Command>", xml, re.S)
+    exe = m.group(1).strip().strip('"') if m else ""
+    info["exe"] = exe
+    info["exe_norm"] = _norm_path(exe)
+    info["is_high"] = "HighestAvailable" in xml
+    info["has_wake"] = "Power-Troubleshooter" in xml
+    info["has_disconnect"] = "10001" in xml
+    return info
+
+
+def _read_task_stamp():
+    """读取首次启动核验通过的本地标记；版本、当前程序路径或任务目标路径变化时失效。
+    命中标记意味着本版本已在本机核验过计划任务配置，后续运行不再查 schtasks。"""
     try:
-        if not autostart_enabled() or not autostart_is_high():
+        with open(_task_stamp_path(), "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if not isinstance(d, dict) or d.get("v") != APP_VERSION:
+            return None
+        cur = _norm_path(sys.executable if getattr(sys, "frozen", False) else "SRC")
+        if d.get("cur_exe") != cur:
+            return None
+        if _norm_path(d.get("task_exe")) != _expected_task_target():
+            return None
+        return d
+    except Exception:
+        return None
+
+
+def _write_task_stamp(info: dict) -> None:
+    try:
+        if not info.get("exists"):
+            return
+        os.makedirs(_DATA_DIR, exist_ok=True)
+        d = {
+            "v": APP_VERSION,
+            "cur_exe": _norm_path(sys.executable if getattr(sys, "frozen", False) else "SRC"),
+            "task_exe": info.get("exe_norm", ""),
+            "high": bool(info.get("is_high") and info.get("has_wake") and info.get("has_disconnect")),
+            "ts": time.time(),
+        }
+        tmp = _task_stamp_path() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+        os.replace(tmp, _task_stamp_path())
+    except Exception:
+        pass
+
+
+def _clear_task_stamp() -> None:
+    try:
+        p = _task_stamp_path()
+        if os.path.exists(p):
+            os.remove(p)
+    except OSError:
+        pass
+
+
+def _task_needs_update(info: dict) -> bool:
+    if not info["exists"] or not info["is_high"] or not info["has_wake"] or not info["has_disconnect"]:
+        return True
+    cur = sys.executable if getattr(sys, "frozen", False) else ""
+    if cur and (not info["exe_norm"] or info["exe_norm"] != _norm_path(cur)):
+        return True
+    return False
+
+
+def _run_autostart_task() -> bool:
+    """非管理员双击时：直接触发已注册的最高权限计划任务执行一次检测（免 UAC）。
+    已核验标记存在时只做 1 次 schtasks /run；无标记时也只读一次 XML（原先要串行跑 4 次 schtasks）。"""
+    try:
+        stamp = _read_task_stamp()
+        if stamp is not None:
+            if not stamp.get("high"):
+                return False
+            target = stamp.get("task_exe", "")
+            if not target or not os.path.exists(target):
+                return False
+            r = _run_hidden(["schtasks", "/run", "/tn", _AUTOSTART_TASK], timeout=10)
+            if r.returncode != 0:
+                _clear_task_stamp()  # 任务被外部删除或失效：清标记，下次重新核验
+                return False
+            return True
+        info = _parse_task_xml(_task_xml())
+        if not info["exists"] or not info["is_high"]:
             return False
-        target = _task_exe()
+        target = info["exe"]
         if not target or not os.path.exists(target):
             return False
         r = _run_hidden(["schtasks", "/run", "/tn", _AUTOSTART_TASK], timeout=10)
-        return r.returncode == 0
+        if r.returncode == 0:
+            if info["has_wake"] and info["has_disconnect"]:
+                _write_task_stamp(info)
+            return True
+        return False
     except Exception:
         return False
 
@@ -2759,49 +2855,63 @@ def autostart_set(enabled: bool):
             user = "%s\\%s" % (os.environ.get("USERDOMAIN", "") or ".",
                                os.environ.get("USERNAME", ""))
             # 管理员：直接注册最高权限任务（后台才能开启 WiFi 无线电）；失败回退普通权限
+            ok = False
             if _is_admin() and _register_autostart(cmd, args, user, "HighestAvailable"):
+                ok = True
+            elif _register_autostart(cmd, args, user, "LeastPrivilege"):
+                ok = True
+            if ok:
+                # 注册完成后立刻核验一次并落盘标记，后续运行直接走零查询快速通道
+                info = _parse_task_xml(_task_xml())
+                _write_task_stamp(info)
                 return True, "已开启：开机 / 联网 / 睡眠唤醒时自动检测并登录（含自动连接 WiFi）"
-            if _register_autostart(cmd, args, user, "LeastPrivilege"):
-                return True, "已开启：开机 / 联网 / 睡眠唤醒时自动检测并登录（管理员运行可解锁自动开 WiFi）"
+            _clear_task_stamp()
             return False, "注册失败，请以管理员身份运行本程序后再试"
         else:
             r = _run_hidden(["schtasks", "/delete", "/tn", _AUTOSTART_TASK, "/f"], timeout=20)
             if r.returncode != 0:
                 return False, "关闭失败，请以管理员身份运行本程序后再试"
+            _clear_task_stamp()
             return True, "已关闭：不再自动登录"
     except Exception as e:
         return False, "操作失败：%s" % e
 
 
 def ensure_autostart():
-    """默认开启「开机自动连接」：任务不存在时注册；管理员运行且任务权限不足 / 缺少唤醒或断网触发器 /
-    路径不是当前 exe 时自动重注册为新版任务。"""
+    """开机自动连接任务自检：只在首次启动（无本地核验标记）或版本/路径变化时执行一次并写标记。
+    标记有效期间直接返回，0 次 schtasks 查询，绝不拖慢后台自动认证。"""
     try:
+        if _read_task_stamp() is not None:
+            return
         _cleanup_legacy_tasks()
-        if not autostart_enabled():
+        info = _parse_task_xml(_task_xml())
+        if not info["exists"]:
             autostart_set(True)
             return
-        if _is_admin() and (not autostart_is_high() or not _task_has_wake_trigger()
-                            or not _task_has_disconnect_trigger()
-                            or not _task_matches_exe()):
+        if _is_admin() and _task_needs_update(info):
             autostart_set(True)
+            return
+        _write_task_stamp(info)
     except Exception:
         pass
 
 
 def _ensure_autostart_interactive():
-    """交互模式后台：注册任务（若不存在）+ 管理员升级 + 非管理员弹一次 UAC 解锁「自动开 WiFi」。"""
+    """交互式启动自检：首次启动核验一次；有最高权限有效标记时立即返回（0 子进程、不弹 UAC）。"""
     try:
+        stamp = _read_task_stamp()
+        if stamp is not None and stamp.get("high"):
+            return
         _cleanup_legacy_tasks()
-        if not autostart_enabled():
-            ensure_autostart()
-        need = ((not autostart_is_high()) or (not _task_has_wake_trigger())
-                or (not _task_has_disconnect_trigger()) or (not _task_matches_exe()))
-        if need:
-            if _is_admin():
-                autostart_set(True)
-            else:
-                _elevate_to_register()
+        info = _parse_task_xml(_task_xml())
+        if info["exists"] and not _task_needs_update(info):
+            _write_task_stamp(info)
+            return
+        if _is_admin():
+            autostart_set(True)
+        else:
+            # 非管理员需要提权升级：弹一次 UAC，子进程 --register-task 注册成功后写入标记
+            _elevate_to_register()
     except Exception:
         pass
 
@@ -2809,6 +2919,7 @@ def _ensure_autostart_interactive():
 def uninstall_cleanup():
     """卸载清理：删除「校园网登录器」计划任务 + 清空数据目录。返回清理项列表（供日志）。"""
     done = []
+    _clear_task_stamp()
     _cleanup_legacy_tasks()
     try:
         r = _run_hidden(["schtasks", "/delete", "/tn", _AUTOSTART_TASK, "/f"], timeout=15)
@@ -4369,9 +4480,16 @@ def main():
 
     # 静默检测互斥：联网事件 / 断网事件 / 睡眠唤醒 / 双击可能同时触发，避免多个实例并发重复登录、重复开关 WiFi
     if headless and not _is_admin():
-        # 普通权限进程无法开关 WiFi 无线电：若已有最高权限计划任务，转交给它执行并立即退出，绝不抢锁空跑
+        # 普通权限后台调用：优先读本地首次核验标记（0 次查询）直接转交最高权限任务，避免普通权限抢锁空跑
         try:
-            if autostart_enabled() and autostart_is_high():
+            stamp = _read_task_stamp()
+            if stamp is not None and stamp.get("high"):
+                r = _run_hidden(["schtasks", "/run", "/tn", _AUTOSTART_TASK], timeout=10)
+                if r.returncode == 0:
+                    log("非管理员后台调用，已转交最高权限计划任务执行检测")
+                    return
+                _clear_task_stamp()  # 标记失效（任务被外部删了）：清理后下次重新核验
+            elif stamp is None and autostart_is_high():
                 r = _run_hidden(["schtasks", "/run", "/tn", _AUTOSTART_TASK], timeout=10)
                 if r.returncode == 0:
                     log("非管理员后台调用，已转交最高权限计划任务执行检测")
@@ -4395,12 +4513,14 @@ def main():
         # 用户拒绝 UAC：降级为普通权限继续（只能断开/连接已开启的 WiFi，无法开关 WiFi 开关）
 
     # 3) 静默检测主流程
+    at = None
     if headless:
-        # 后台静默：任务不存在时注册，不弹任何窗（退出前会等它完成，避免线程随进程被杀）
-        at = threading.Thread(target=ensure_autostart, daemon=True)
-        at.start()
+        # 仅首次启动（无本地核验标记）时后台自检一次任务；标记有效时完全不做任务查询、不等线程
+        if _read_task_stamp() is None:
+            at = threading.Thread(target=ensure_autostart, daemon=True)
+            at.start()
     else:
-        # 正常权限的交互启动：后台确保任务存在/已升级
+        # 正常权限的交互启动：内部有本地标记会直接秒退
         threading.Thread(target=_ensure_autostart_interactive, daemon=True).start()
 
     result = ensure_online(wait_mutex=(0.0 if headless else 30.0))
@@ -4410,10 +4530,11 @@ def main():
             notify("校园网自动连接", result)
         elif result.startswith("多次登录未成功"):
             notify("校园网自动连接失败", result, kind="error")
-        try:
-            at.join(timeout=6)  # 等后台注册任务完成（正常 <1 秒）
-        except Exception:
-            pass
+        if at is not None:
+            try:
+                at.join(timeout=6)  # 仅首次自检时等待任务注册收尾（正常 <1 秒）
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
