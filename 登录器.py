@@ -4175,6 +4175,19 @@ class _ConfigUI:
         # ac_id / type / client_type 是学校认证固定参数（默认 1），不需要用户填写，保留在配置里
         self.ent_check = self._grid_item(grid, "检查网址", 1, 0)
 
+        # ---- 高级设置：详细诊断日志（按钮式开关，放在「检查网址」右侧空位） ----
+        self.var_verbose = tk.BooleanVar(value=bool(cfg.get("verbose_log", False)))
+        tk.Label(grid, text="详细诊断日志", bg=P["bg"], fg=P["muted"],
+                 font=(FONT, 9)).grid(row=2, column=1, sticky="w", pady=(6, 3), padx=(0, 8))
+        self.btn_verbose = tk.Button(
+            grid, text="已关闭", relief="flat", font=(FONT, 9), cursor="hand2",
+            borderwidth=0, pady=5, command=self._toggle_verbose)
+        self.btn_verbose.grid(row=3, column=1, sticky="ew", padx=(0, 8))
+        self.btn_verbose.bind("<Enter>", lambda _e: self._verbose_hover(True), add="+")
+        self.btn_verbose.bind("<Leave>", lambda _e: self._verbose_hover(False), add="+")
+        self._verbose_hovering = False
+        self._refresh_verbose_btn()
+
         row3 = tk.Frame(self.adv_frame, bg=P["bg"])
         row3.pack(fill="x", pady=(10, 0))
         row3.columnconfigure(0, weight=1, uniform="adv2")
@@ -4189,18 +4202,10 @@ class _ConfigUI:
             activebackground=P["btn_f"], fg=P["btn_txt"], activeforeground=P["btn_txt"],
             font=(FONT, 9), cursor="hand2", command=self._run_opt, borderwidth=0, pady=6)
         self.btn_opt.grid(row=1, column=1, sticky="ew", padx=(6, 0))
-        self.lbl_opt = tk.Label(self.adv_frame, text="", bg=P["bg"],
-                                fg=P["muted"], font=(FONT, 8), wraplength=400)
-        self.lbl_opt.pack(anchor="w", pady=(4, 0))
-
-        # ---- 高级设置：详细诊断日志开关 ----
-        # 与上方系统优化提醒同字号、同色，开启时以「✓」+ 亮色区分状态
-        self.var_verbose = tk.BooleanVar(value=bool(cfg.get("verbose_log", False)))
-        self.lbl_verbose = tk.Label(self.adv_frame, text="", bg=P["bg"],
-                                    font=(FONT, 8), cursor="hand2")
-        self.lbl_verbose.pack(anchor="w", pady=(8, 0))
-        self.lbl_verbose.bind("<Button-1>", self._toggle_verbose)
-        self._refresh_verbose_label()
+        # 状态提醒紧跟在「一键系统优化」按钮正下方、左边缘与按钮对齐（不落在左侧输入框下方）
+        self.lbl_opt = tk.Label(row3, text="", bg=P["bg"], justify="left",
+                                fg=P["muted"], font=(FONT, 8), wraplength=320)
+        self.lbl_opt.grid(row=2, column=1, sticky="w", padx=(6, 0), pady=(4, 0))
 
         # ---- 高级设置：卸载 ----
         self.btn_uninst = tk.Button(
@@ -4458,37 +4463,57 @@ class _ConfigUI:
         self._set_entry(self.ent_user, cfg.get("username", ""))
         self._set_entry(self.ent_pwd, cfg.get("password", ""))
         self.cmb_domain.set(_DOMAIN_TO_CN.get(cfg.get("domain", ""), cfg.get("domain", "")))
+        for _e in (self.ent_domain, self.ent_portal, self.ent_check):
+            _e.delete(0, "end")
         self.ent_domain.insert(0, cfg.get("domain", ""))
         self.ent_portal.insert(0, cfg.get("portal", ""))
         self.ent_check.insert(0, cfg.get("check_url", ""))
         self.cmb_prefer.set("无线网络优先" if cfg.get("prefer") == "wifi" else "有线网络优先")
         self.var_verbose.set(bool(cfg.get("verbose_log", False)))
-        self._refresh_verbose_label()
+        self._refresh_verbose_btn()
         if sysopt_done():
             self.lbl_opt.configure(text="已执行过系统优化", fg=P["muted"])
 
-    def _refresh_verbose_label(self):
-        """刷新详细诊断日志开关：与上方系统优化提醒同字号；开启显示「✓」+ 亮色，关闭显示普通灰字。"""
+    def _refresh_verbose_btn(self):
+        """刷新详细诊断日志按钮：开启为亮色实心按钮「已开启」，关闭为普通深色按钮「已关闭」。"""
         on = bool(self.var_verbose.get())
-        self.lbl_verbose.configure(text=("✓ 详细诊断日志" if on else "详细诊断日志"),
-                                   fg=(P["txt"] if on else P["muted"]))
+        self.btn_verbose.configure(text=("已开启" if on else "已关闭"))
+        self._verbose_hover(self._verbose_hovering)
+
+    def _verbose_hover(self, entering):
+        self._verbose_hovering = entering
+        on = bool(self.var_verbose.get())
+        if on:
+            bg = P["acc_d"] if entering else P["acc"]
+            self.btn_verbose.configure(bg=bg, activebackground=P["acc_p"],
+                                       fg=P["acc_fg"], activeforeground=P["acc_fg"])
+        else:
+            bg = P["btn_f"] if entering else P["btn"]
+            self.btn_verbose.configure(bg=bg, activebackground=P["btn_p"],
+                                       fg=P["btn_txt"], activeforeground=P["btn_txt"])
 
     def _toggle_verbose(self, _evt=None):
-        self.var_verbose.set(not bool(self.var_verbose.get()))
-        self._refresh_verbose_label()
+        """点击按钮切换并立即生效保存（无需再点底部保存）。"""
+        global _VERBOSE
+        on = not bool(self.var_verbose.get())
+        self.var_verbose.set(on)
+        cfg["verbose_log"] = on
+        _VERBOSE = on
+        save_config()
+        self._refresh_verbose_btn()
 
     def _run_opt(self):
         if getattr(self, "_opting", False):
             return
         self._opting = True
         try:
-            self.lbl_opt.configure(text="正在请求管理员权限…（如弹出 UAC 请点“是”）", fg=P["muted"])
+            self.lbl_opt.configure(text="正在请求管理员权限，请在弹窗中确认", fg=P["muted"])
             self.root.update_idletasks()
             if request_sysopt():
                 self.lbl_opt.configure(
-                    text="已发出优化请求，授权后自动执行。完成结果写入日志。", fg=P["muted"])
+                    text="已发出优化请求，执行结果见日志", fg=P["muted"])
             else:
-                self.lbl_opt.configure(text="请求失败，请右键 exe 以管理员身份运行后再点此按钮", fg=P["err"])
+                self.lbl_opt.configure(text="请求失败，请以管理员身份运行后重试", fg=P["err"])
         finally:
             self._opting = False
 
