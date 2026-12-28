@@ -72,6 +72,21 @@ cfg = {"username": "", "domain": "@dxwx", "portal": PORTAL,
 
 
 _LOG_LOCK = threading.Lock()  # 后台状态线程 / 连接线程 / headless 主线程会并发写日志，加锁防止轮转与写入竞态
+_PROC_T0 = time.time()        # 本模块开始执行的时刻（用于计算启动耗时，兜底用）
+_RUN_T0 = 0.0                 # 本轮联网检测的起始时刻（ensure_online 里设置），耗时日志以此为基准
+_TRACE = threading.local()    # 线程局部标记：只有真正在跑联网检测的线程才输出探测明细，GUI 定时状态轮询不刷日志
+
+
+def _dur(sec: float) -> str:
+    """耗时格式化：不足 1 秒显示 ms，否则显示带 2 位小数的秒。"""
+    sec = max(0.0, float(sec))
+    if sec < 1.0:
+        return "%dms" % int(round(sec * 1000))
+    return "%.2fs" % sec
+
+
+def _trace_on() -> bool:
+    return bool(getattr(_TRACE, "on", False))
 
 
 def log(msg: str):
@@ -84,6 +99,48 @@ def log(msg: str):
                 f.write(line + "\n")
     except OSError:
         pass
+
+
+def tlog(msg: str):
+    """耗时详细日志：消息前加「[耗时 x]」，x = 距本轮检测开始（ensure_online）经过的时间。"""
+    try:
+        base = _RUN_T0
+        if base:
+            log("[耗时 %s] %s" % (_dur(time.time() - base), msg))
+        else:
+            log(msg)
+    except Exception:
+        log(msg)
+
+
+def dlog(msg: str):
+    """探测明细日志：仅在联网检测线程内输出（GUI 每 5 秒一次的状态探测不写日志，避免刷屏）。"""
+    if _trace_on():
+        tlog(msg)
+
+
+def _process_age() -> float:
+    """当前进程自创建以来的秒数（含 PyInstaller 单文件解包、杀软扫描等启动耗时）。"""
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.GetProcessTimes.argtypes = [wintypes.HANDLE,
+                                        ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME),
+                                        ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME)]
+        k32.GetSystemTimeAsFileTime.argtypes = [ctypes.POINTER(wintypes.FILETIME)]
+        c, e, k, u, now = (wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME(),
+                           wintypes.FILETIME(), wintypes.FILETIME())
+        if k32.GetProcessTimes(k32.GetCurrentProcess(), ctypes.byref(c), ctypes.byref(e),
+                               ctypes.byref(k), ctypes.byref(u)):
+            k32.GetSystemTimeAsFileTime(ctypes.byref(now))
+            ct = (c.dwHighDateTime << 32) | c.dwLowDateTime
+            nt = (now.dwHighDateTime << 32) | now.dwLowDateTime
+            age = (nt - ct) / 1e7
+            if 0 <= age < 3600:
+                return age
+    except Exception:
+        pass
+    return max(0.0, time.time() - _PROC_T0)
 
 
 # ============ 子进程统一隐藏控制台窗口 ============
@@ -571,36 +628,49 @@ _PROBE_TIMEOUT = 1.5  # 外网探测单次超时：实测正常 0.6s 内返回�
                       # 同时把命中不可达 CDN 节点时的等待从 3s 压到 1.5s（总耗时更稳）
 
 
-def _probe_once(url: str, timeout: float, sip: str, idx: int, builtin: str = "") -> bool:
+def _probe_detail(url: str, timeout: float, sip: str, idx: int, builtin: str = ""):
+    """单次外网探测，返回 (是否在线, 原因说明)。原因只用于详细日志，判定逻辑与旧版完全一致。"""
+    t0 = time.time()
     try:
         status, final_url, raw = _http_fetch(url, timeout, sip, idx)
-    except Exception:
-        return False  # 严格只认绑定网卡的结果，不回退到其它网卡
+    except Exception as e:
+        return False, "请求异常:%s（%s）" % (str(e)[:50] or type(e).__name__, _dur(time.time() - t0))
+    dt = _dur(time.time() - t0)
     if status not in (200, 204):
-        return False
+        return False, "HTTP 状态码 %s（%s）" % (status, dt)
     h1 = (urllib.parse.urlparse(url).hostname or "").lower()
     h2 = (urllib.parse.urlparse(final_url).hostname or "").lower()
     if not _same_host(h1, h2):   # 被校园网认证页劫持跳转 → 未在线
-        return False
+        return False, "被重定向到 %s（%s）" % (h2 or "未知地址", dt)
     data = raw.lower()
     if builtin == "204":
-        return status == 204
+        return (status == 204), ("HTTP 204 通过（%s）" % dt if status == 204 else "状态码 %s（%s）" % (status, dt))
     if builtin == "baidu":
-        return status == 200 and ("baidu" in data or "百度" in data) and "srun_portal" not in data
+        ok = status == 200 and ("baidu" in data or "百度" in data) and "srun_portal" not in data
+        return ok, ("百度页面关键字命中（%s）" % dt if ok else "页面无百度内容或含认证页标记（%s）" % dt)
     kw = (cfg.get("check_keyword") or "").strip().lower()
     if kw:
-        return kw in data
+        ok = kw in data
+        return ok, ("页面包含关键字「%s」（%s）" % (kw, dt) if ok else "页面不含关键字「%s」（%s）" % (kw, dt))
     if status == 204:
-        return True
+        return True, "HTTP 204 通过（%s）" % dt
     captive_markers = ("srun_portal", "srun_bx1", "ac_id", "get_challenge",
                        "challenge", "上网认证", "请登录", "上网登录", "portal")
-    if any(m in data for m in captive_markers):
-        return False
+    hit = next((m for m in captive_markers if m in data), "")
+    if hit:
+        return False, "返回的是认证页面（含「%s」，%s）" % (hit, dt)
     if h1.endswith("baidu.com"):
-        return "baidu" in data or "百度" in data
+        ok = "baidu" in data or "百度" in data
+        return ok, ("百度页面关键字命中（%s）" % dt if ok else "页面非百度内容（%s）" % dt)
     if h1.endswith("msftconnecttest.com"):
-        return "microsoft connect test" in data
-    return len(data) >= 8
+        ok = "microsoft connect test" in data
+        return ok, ("微软连通性测试页命中（%s）" % dt if ok else "页面非预期内容（%s）" % dt)
+    ok = len(data) >= 8
+    return ok, ("响应长度 %d 字节（%s）" % (len(data), dt) if ok else "响应内容过短（%s）" % dt)
+
+
+def _probe_once(url: str, timeout: float, sip: str, idx: int, builtin: str = "") -> bool:
+    return _probe_detail(url, timeout, sip, idx, builtin)[0]
 
 
 def is_online(source_ip=None, ifindex: int = 0) -> bool:
@@ -616,12 +686,19 @@ def is_online(source_ip=None, ifindex: int = 0) -> bool:
     if "msftconnecttest.com" not in (user_url or "") and user_url not in ("http://www.baidu.com",):
         probes = [(user_url, 2.5, ""), probes[0], probes[1]]
     seen = set()
+    t_all = time.time()
+    idx_p = 0
     for u, t, kind in probes:
         if u in seen:
             continue
         seen.add(u)
-        if _probe_once(u, t, sip, idx, kind):
+        idx_p += 1
+        dlog("外网探测 %d：%s（绑定 %s，单次超时 %s）" % (idx_p, u, sip or "默认出口", _dur(t)))
+        ok, why = _probe_detail(u, t, sip, idx, kind)
+        dlog("外网探测 %d → %s：%s" % (idx_p, "通过（判定在线）" if ok else "未通过", why))
+        if ok:
             return True
+    dlog("外网探测全部未通过：判定当前为未在线（共 %d 个探测点，合计 %s）" % (idx_p, _dur(time.time() - t_all)))
     return False
 
 
@@ -829,18 +906,25 @@ def stage_update(new_exe: str, target_exe: str, restart_args=("--config",)) -> b
 def login(source_ip=None, ifindex: int = 0) -> bool:
     global _LAST_LOGIN_ERR
     _LAST_LOGIN_ERR = ""
+    t_start = time.time()
     # sign_error 多为并发登录 / challenge 被顶掉导致的瞬时失败：换新 challenge 重试一次，不把中间失败写进日志
     sip, idx = _resolve_bind(source_ip, ifindex)
+    tlog("登录认证开始：出口=%s（ifIndex=%s），最多 2 次尝试" % (sip or "默认", idx or "自动"))
     for attempt in range(2):
         try:
+            p0 = time.time()
+            tlog("登录环节 1/3：请求挑战码 get_challenge 开始")
             ch = get_challenge(source_ip=sip, ifindex=idx)
+            tlog("登录环节 1/3：获取挑战码完成（%s）" % _dur(time.time() - p0))
             token = ch["challenge"]
             ip = ch.get("client_ip") or ch.get("online_ip") or ""
             if not ip or not token:
+                tlog("登录中止：挑战码响应缺少 token 或 client_ip，无法继续")
                 return False
             if sip and ip and ip != sip:
                 # challenge 返回的客户端 IP 与当前绑定网卡 IP 不一致：说明出口串到了别的网卡，拒绝误登
                 log("出口 IP 校验不一致（网卡 %s，认证返回 %s），本次不提交登录" % (sip, ip))
+                tlog("登录中止：出口 IP 校验不一致，未提交登录（已用时 %s）" % _dur(time.time() - t_start))
                 return False
             username_full = full_username()
             acid = str(cfg.get("ac_id", "1"))
@@ -858,28 +942,41 @@ def login(source_ip=None, ifindex: int = 0) -> bool:
                 "captchaId": "", "captchaVal": "", "mac": "", "callback": "jQuery",
             }
             url = portal_base() + "/cgi-bin/srun_portal?" + urllib.parse.urlencode(params)
+            tlog("登录环节 2/3：计算 XXTEA/校验和完成（用户名=%s，绑定 IP=%s，ac_id=%s），提交认证请求（超时 8s）"
+                 % (username_full, ip, acid))
+            p0 = time.time()
             res = parse_jsonp(http_get(url, 8, source_ip=sip, ifindex=idx))
+            dt_sub = _dur(time.time() - p0)
             if res.get("error") == "ok" or res.get("suc_msg") == "ip_already_online_error":
                 if res.get("suc_msg") == "ip_already_online_error":
                     log("已在线，无需重复登录（IP: %s）" % ip)
                 else:
                     log("登录成功（%s）" % res.get("suc_msg", "login_ok"))
+                tlog("登录环节 3/3：认证服务器返回 %s（请求耗时 %s，login 总耗时 %s）"
+                     % (res.get("suc_msg") or res.get("error") or "ok", dt_sub, _dur(time.time() - t_start)))
                 return True
             err = res.get("error")
             if err == "sign_error" and attempt == 0:
+                tlog("登录环节 3/3：认证返回 sign_error（请求耗时 %s，多为并发登录/挑战码被顶掉），0.5s 后换新挑战码重试一次"
+                     % dt_sub)
                 time.sleep(0.5)
                 continue
             _LAST_LOGIN_ERR = str(err or "login_failed")
             log("登录失败：%s" % (res.get("error_msg") or err))
+            tlog("登录认证结束：失败（error=%s，请求耗时 %s，总耗时 %s）"
+                 % (err or "login_failed", dt_sub, _dur(time.time() - t_start)))
             return False
         except Exception as e:
             if _is_link_down(e):
                 _LAST_LOGIN_ERR = "link_down"
                 log("登录失败：本地链路不可达")
+                tlog("登录认证结束：本地链路不可达（%s，总耗时 %s）" % (e, _dur(time.time() - t_start)))
             else:
                 _LAST_LOGIN_ERR = "exception"
                 log("登录失败：%s" % e)
+                tlog("登录认证结束：异常（%s，总耗时 %s）" % (e, _dur(time.time() - t_start)))
             return False
+    tlog("登录认证结束：两次尝试均未成功（总耗时 %s）" % _dur(time.time() - t_start))
     return False
 
 
@@ -1000,14 +1097,27 @@ def _ip_still_present(ip: str) -> bool:
 
 def _link_stable(kind: str, ip: str, seconds: float) -> bool:
     """在 seconds 秒内同一类型同一 IP 始终存在（排除有线 1~2 秒闪断冒充稳定连接）。"""
-    deadline = time.time() + seconds
+    t0 = time.time()
+    tlog("链路稳定检查开始：%s %s 需连续稳定 %s（每 0.4s 复查一次地址与物理连接）"
+         % (kind, ip, _dur(seconds)))
+    deadline = t0 + seconds
+    nxt = 0.0  # 下一次“每秒播报”的时间点
     while time.time() < deadline:
         if not _link_still_valid(kind, ip):
+            tlog("链路稳定检查失败：%s %s 地址已消失（已等待 %s）" % (kind, ip, _dur(time.time() - t0)))
             return False
         if kind == "有线" and not wired_present():
+            tlog("链路稳定检查失败：有线物理连接已断开（已等待 %s）" % _dur(time.time() - t0))
             return False
+        el = time.time() - t0
+        if el >= nxt:
+            tlog("链路稳定检查中：已等待 %.1fs / %.1fs，%s %s 地址正常%s"
+                 % (el, seconds, kind, ip, "、网线在位" if kind == "有线" else ""))
+            nxt = el + 1.0
         time.sleep(min(0.4, max(0.05, deadline - time.time())))
-    return _link_still_valid(kind, ip) and (kind != "有线" or wired_present())
+    ok = _link_still_valid(kind, ip) and (kind != "有线" or wired_present())
+    tlog("链路稳定检查%s：%s %s（用时 %s）" % ("通过" if ok else "失败", kind, ip, _dur(time.time() - t0)))
+    return ok
 
 
 def _wlan_iface_info():
@@ -1176,83 +1286,157 @@ def _decode_console(raw: bytes) -> str:
 
 def _portal_tcp_ok(source_ip: str, ifindex: int, timeout: float = 1.5) -> bool:
     """TCP 直连校园网认证服务器（不需要认证通过），验证该网卡到 Portal 的三层链路真实可达。"""
+    host, port = "?", 0
     try:
         u = urllib.parse.urlparse(portal_base())
         host = u.hostname or "172.16.245.50"
         port = u.port or (443 if u.scheme == "https" else 80)
+        t0 = time.time()
         s = _open_bound_socket(host, port, timeout, source_ip, ifindex)
         try:
             s.close()
         except Exception:
             pass
+        dlog("认证服务器 TCP %s:%s 连接成功（绑定 %s，%s）" % (host, port, source_ip or "默认", _dur(time.time() - t0)))
         return True
-    except Exception:
+    except Exception as e:
+        dlog("认证服务器 TCP %s:%s 连接失败（绑定 %s）：%s" % (host, port, source_ip or "默认", str(e)[:80]))
         return False
 
 
 def _wait_portal_ready(source_ip: str, ifindex: int, seconds: float) -> bool:
-    deadline = time.time() + seconds
+    t0 = time.time()
+    deadline = t0 + seconds
+    tlog("认证服务器可达性检查开始：TCP %s（绑定 %s，最长等待 %s，每 0.5s 尝试一次）"
+         % (portal_base(), source_ip, _dur(seconds)))
+    tries = 0
+    nxt = 0.0  # 下一次“每秒播报”的时间点
     while time.time() < deadline:
         if not _ip_still_present(source_ip):
+            tlog("认证服务器可达性检查失败：本机地址 %s 已消失（已用时 %s）" % (source_ip, _dur(time.time() - t0)))
             return False
+        tries += 1
+        p0 = time.time()
         if _portal_tcp_ok(source_ip, ifindex, timeout=1.5):
+            tlog("认证服务器可达：第 %d 次 TCP 连接成功（本次 %s，合计 %s）"
+                 % (tries, _dur(time.time() - p0), _dur(time.time() - t0)))
             return _ip_still_present(source_ip)
+        el = time.time() - t0
+        if tries == 1 or el >= nxt:
+            tlog("认证服务器暂不可达：已等待 %.1fs / %s，第 %d 次 TCP 尝试失败（本次 %s），继续重试"
+                 % (el, _dur(seconds), tries, _dur(time.time() - p0)))
+            nxt = el + 1.0
         time.sleep(0.5)
+    tlog("认证服务器可达性检查失败：%s 内 TCP 始终不可达（共尝试 %d 次）" % (_dur(seconds), tries))
     return False
 
 
 def _enable_wifi(ssid: str) -> bool:
     """打开 WiFi 开关（无线电）并连接指定 SSID（须已保存过该网络的凭据）。不动无线网卡本身。"""
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    t0 = time.time()
     try:
         # 1) 打开 WiFi 无线电开关（管理员权限下生效；普通权限被拒则静默忽略）
-        if not _wlan_set_radio(True) and _is_admin():
+        tlog("开启 WiFi 步骤 1/2：把 WiFi 软件开关（无线电）切到「开」")
+        p0 = time.time()
+        radio_ok = _wlan_set_radio(True)
+        tlog("开启 WiFi 步骤 1/2：软件开关切换%s（%s）"
+             % ("成功" if radio_ok else "失败", _dur(time.time() - p0)))
+        if not radio_ok and _is_admin():
             log("打开 WiFi 开关失败（WlanSetInterface radio_state 被拒）")
         # 2) 连接已保存的校园网（普通权限即可）
         #    无线电刚打开时网卡要几秒才就绪，connect 可能暂时被拒 → 每秒重试，最多 15 秒
         r = None
-        for _ in range(15):
+        tlog("开启 WiFi 步骤 2/2：netsh wlan connect name=%s（每秒重试，最多 15 次）" % ssid)
+        for i in range(15):
+            p0 = time.time()
             r = subprocess.run(["netsh", "wlan", "connect", "name=" + ssid],
                                capture_output=True, timeout=15, creationflags=flags)
             if r.returncode == 0:
+                tlog("开启 WiFi 步骤 2/2：第 %d 次 netsh 发起连接成功（本次 %s，累计 %s）"
+                     % (i + 1, _dur(time.time() - p0), _dur(time.time() - t0)))
                 return True
+            tlog("开启 WiFi 步骤 2/2：第 %d 次 netsh 发起连接未成功（rc=%d，本次 %s），1s 后重试"
+                 % (i + 1, r.returncode, _dur(time.time() - p0)))
             time.sleep(1)
         out = _decode_console(r.stderr or r.stdout or b"").strip() if r else ""
         log("连接 WiFi %s 失败：%s" % (ssid, out[:120] or ("rc=%d" % (r.returncode if r else -1))))
+        tlog("开启 WiFi 失败：15 次 netsh 连接尝试均未成功（累计 %s）" % _dur(time.time() - t0))
         return False
     except Exception as e:
         log("开启 WiFi 失败：%s" % e)
+        tlog("开启 WiFi 异常：%s（累计 %s）" % (e, _dur(time.time() - t0)))
         return False
 
 
 def _wait_wifi(ssid: str):
     """开启 WiFi 并等待无线出口就绪（Preferred IP + 到认证服务器 TCP 可达），返回 (kind, ip)。
     只有拿到 IP 但三层链路尚未就绪（例如刚关联上 AP 还在走安全状态机/DHCP 收敛）不会提前返回。"""
+    t0 = time.time()
+    tlog("连接 WiFi 流程开始：SSID=%s，打开开关并等待无线就绪（上限 %s）" % (ssid, _dur(WIFI_CONNECT_WAIT)))
     if not _enable_wifi(ssid):
+        tlog("连接 WiFi 流程结束：开启 WiFi/发起连接失败（用时 %s）" % _dur(time.time() - t0))
         return "", ""
     deadline = time.time() + WIFI_CONNECT_WAIT
+    nxt = 0.0  # 下一次“每秒播报”的时间点
+    seen_wifi_ip = ""
     while time.time() < deadline:
+        el = time.time() - t0
+        wip_now = ""
         for kind, wip, widx in _link_entries():
-            if kind == "无线" and _portal_tcp_ok(wip, widx, timeout=1.5):
-                return "无线", wip
+            if kind == "无线":
+                wip_now = wip
+                if _portal_tcp_ok(wip, widx, timeout=1.5):
+                    tlog("连接 WiFi 流程结束：无线就绪，地址 %s（ifIndex=%s），认证服务器 TCP 可达（用时 %s）"
+                         % (wip, widx, _dur(time.time() - t0)))
+                    return "无线", wip
+                break
+        if el >= nxt:
+            if wip_now:
+                seen_wifi_ip = wip_now
+                tlog("等待无线就绪中：已等待 %.1fs / %s，已拿到无线地址 %s，但认证服务器暂不可达"
+                     % (el, _dur(WIFI_CONNECT_WAIT), wip_now))
+            else:
+                tlog("等待无线就绪中：已等待 %.1fs / %s，无线网卡尚未拿到本机地址"
+                     % (el, _dur(WIFI_CONNECT_WAIT)))
+            nxt = el + 1.0
         time.sleep(0.8)
     # 超时但已有无线 Preferred IP：仍交给调用方尝试，不空等返回空
     wip, _idx = _find_kind_ip("无线")
-    return ("无线", wip) if wip else ("", "")
+    if wip:
+        tlog("连接 WiFi 流程结束：等待 %s 超时，但已拿到无线地址 %s（认证服务器 TCP 仍不可达），继续交给登录尝试"
+             % (_dur(WIFI_CONNECT_WAIT), wip))
+        return "无线", wip
+    tlog("连接 WiFi 流程结束：等待 %s 超时，未拿到无线地址%s"
+         % (_dur(WIFI_CONNECT_WAIT), ("（曾拿到 " + seen_wifi_ip + "，现已消失）") if seen_wifi_ip else ""))
+    return "", ""
 
 
 def _wifi_off() -> None:
     """有线已连时关闭 WiFi：已连接则断开 + 关闭 WiFi 软件无线电开关（等同设置里的 WiFi 开关）。
     不碰无线网卡本身（不禁用适配器）；仅当拿不到管理员权限时才可能关不掉。"""
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    if any(k == "无线" for k, _ in _link_candidates()):
+    t0 = time.time()
+    wconn = next((lip for k, lip in _link_candidates() if k == "无线"), "")
+    if wconn:
+        tlog("关闭 WiFi 步骤 1/2：检测到无线连接 %s，执行 netsh wlan disconnect（超时 10s）" % wconn)
+        p0 = time.time()
         try:
-            subprocess.run(["netsh", "wlan", "disconnect"],
-                           capture_output=True, timeout=10, creationflags=flags)
-        except Exception:
-            pass
-    if not _wlan_set_radio(False) and _is_admin():
+            r = subprocess.run(["netsh", "wlan", "disconnect"],
+                               capture_output=True, timeout=10, creationflags=flags)
+            tlog("关闭 WiFi 步骤 1/2：netsh disconnect 完成（rc=%s，%s）"
+                 % (getattr(r, "returncode", "?"), _dur(time.time() - p0)))
+        except Exception as e:
+            tlog("关闭 WiFi 步骤 1/2：netsh disconnect 异常（%s，%s）" % (str(e)[:60], _dur(time.time() - p0)))
+    else:
+        tlog("关闭 WiFi 步骤 1/2：当前无无线连接，无需断开")
+    tlog("关闭 WiFi 步骤 2/2：把 WiFi 软件开关（无线电）切到「关」")
+    p0 = time.time()
+    ok = _wlan_set_radio(False)
+    tlog("关闭 WiFi 步骤 2/2：软件开关切换%s（%s）" % ("成功" if ok else "失败", _dur(time.time() - p0)))
+    if not ok and _is_admin():
         log("关闭 WiFi 失败（WlanSetInterface radio_state 被拒）")
+    tlog("关闭 WiFi 结束：%s（总耗时 %s）" % ("已关闭" if ok else "未确认关闭", _dur(time.time() - t0)))
 
 
 def needs_login(source_ip=None, ifindex: int = 0) -> bool:
@@ -1310,12 +1494,25 @@ def _release_online_mutex() -> None:
 def ensure_online(wait_mutex: float = 45.0) -> str:
     """确保当前在线（同一时间只允许一个检测/登录流程，避免并发互踢），返回本次结果文案。
     后台计划任务触发传 wait_mutex=0：已有检测在执行时直接跳过，不在有线抖动期间排队重复登录。"""
+    global _RUN_T0
+    t_lock = time.time()
     if not _acquire_online_mutex(wait_sec=wait_mutex):
         log("已有连接检测在执行，跳过本次重复连接")
         return "已有连接检测在执行，请稍候"
+    t_got = time.time()
+    _RUN_T0 = t_got
+    _TRACE.on = True
+    tlog("========== 本轮联网检测开始（获取互斥锁耗时 %s，等待预算 %s） =========="
+         % (_dur(t_got - t_lock), _dur(wait_mutex)))
     try:
-        return _ensure_online_locked()
+        res = _ensure_online_locked()
+        tlog("========== 本轮联网检测结束：%s（总耗时 %s） ==========" % (res, _dur(time.time() - t_got)))
+        return res
+    except Exception as e:
+        tlog("========== 本轮联网检测异常：%s（总耗时 %s） ==========" % (e, _dur(time.time() - t_got)))
+        raise
     finally:
+        _TRACE.on = False
         _release_online_mutex()
 
 
@@ -1325,76 +1522,125 @@ def _try_exit(kind: str, ip: str, ifidx: int, attempts: int = 2,
     返回 (status, message)：status ∈ ('ok', 'fail', 'link_down')。
     tried 传入 set 时记录本次实际发起过登录的 (kind, ip)，供终检去重避免反复轰炸认证服务器。
     若 allow_wifi_reset 且认证显示成功但本机外网始终不通，自动关开一次 WiFi 无线电开关再试（模拟手动开关 WiFi 自愈）。"""
+    t0 = time.time()
+    tlog("开始处理%s出口 %s（ifIndex=%s，最多登录 %d 次，允许重置 WiFi=%s）"
+         % (kind, ip, ifidx, attempts, "是" if allow_wifi_reset else "否"))
+    tlog("%s %s：认证服务器可达性预检开始（上限 %s）" % (kind, ip, _dur(14.0 if kind == "无线" else 3.0)))
     if not _wait_portal_ready(ip, ifidx, 14.0 if kind == "无线" else 3.0):
         log("%s %s 尚未连通认证服务器%s" % (kind, ip, "（链路已断开）" if not _ip_still_present(ip) else "（到认证页路径未就绪）"))
+        tlog("%s %s 预检失败：%s（已用时 %s）"
+             % (kind, ip, "链路已断开" if not _ip_still_present(ip) else "到认证页路径未就绪", _dur(time.time() - t0)))
         return ("link_down" if not _ip_still_present(ip) else "fail"), ""
 
     auth_rejected = False
     for attempt in range(attempts):
+        tlog("%s %s：第 %d/%d 次登录尝试开始" % (kind, ip, attempt + 1, attempts))
         if not _link_still_valid(kind, ip):
+            tlog("%s %s：链路地址已消失，判定 link_down（已用时 %s）" % (kind, ip, _dur(time.time() - t0)))
             return "link_down", ""
+        p0 = time.time()
+        tlog("%s %s：检查本机当前是否已在线" % (kind, ip))
         if is_online(source_ip=ip, ifindex=ifidx):
             msg = "已在线，无需登录（%s %s）" % (kind, ip)
             log(msg)
+            tlog("%s %s：检查结果=已在线，无需登录（检查耗时 %s）" % (kind, ip, _dur(time.time() - p0)))
             return "ok", msg
+        tlog("%s %s：当前未在线（检查耗时 %s），开始执行登录认证" % (kind, ip, _dur(time.time() - p0)))
         if tried is not None:
             tried.add((kind, ip))
         if login(source_ip=ip, ifindex=ifidx):
             # 认证通过后立即先探一次（通了零等待），之后每 0.5 秒经本机网卡确认一次外网放行（8 秒上限）
-            deadline = time.time() + 8.0
+            tlog("%s %s：登录接口返回成功，开始确认本机外网放行（上限 8s，每 0.5s 探测一次）" % (kind, ip))
+            t_ok = time.time()
+            deadline = t_ok + 8.0
+            nxt = 0.0  # 下一次“每秒播报”的时间点
+            n_probe = 0
             while True:
+                n_probe += 1
+                p0 = time.time()
                 if is_online(source_ip=ip, ifindex=ifidx):
                     msg = "登录成功，外网已连通（%s %s）" % (kind, ip)
                     log(msg)
+                    tlog("%s %s：外网放行确认通过（第 %d 次确认，本次 %s，从登录成功起已等待 %s）"
+                         % (kind, ip, n_probe, _dur(time.time() - p0), _dur(time.time() - t_ok)))
                     return "ok", msg
+                el = time.time() - t_ok
                 if time.time() >= deadline:
+                    tlog("%s %s：外网放行确认超时（%s 内探测 %d 次均未通过）" % (kind, ip, _dur(8.0), n_probe))
                     break
+                if el >= nxt:
+                    tlog("%s %s：认证已受理，等待外网放行中：已等待 %.1fs / 8.0s，第 %d 次确认未通过（本次 %s）"
+                         % (kind, ip, el, n_probe, _dur(time.time() - p0)))
+                    nxt = el + 1.0
                 time.sleep(0.5)
             log("认证已受理，但本机经%s %s 外网仍不通（第 %d/%d 次）" % (kind, ip, attempt + 1, attempts))
         else:
             err = (_LAST_LOGIN_ERR or "")
+            tlog("%s %s：第 %d/%d 次登录未成功（错误码=%s）" % (kind, ip, attempt + 1, attempts, err or "未知"))
             if err in ("username_error", "password_error", "auth_fail", "user_not_exist"):
                 auth_rejected = True
             if not _link_still_valid(kind, ip):
+                tlog("%s %s：登录失败后链路地址已消失，判定 link_down（已用时 %s）" % (kind, ip, _dur(time.time() - t0)))
                 return "link_down", ""
         if attempt < attempts - 1:
+            tlog("%s %s：1.5s 后进行下一次登录尝试" % (kind, ip))
             time.sleep(1.5)
 
     if allow_wifi_reset and kind == "无线" and not auth_rejected:
         # 只重置一次（递归时 allow_wifi_reset=False），避免密码错误或死循环反复开关 WiFi
         log("WiFi 认证后外网仍未放通，自动关闭并重新打开 WiFi 开关后重试（非禁用网卡）")
+        tlog("准备重置 WiFi：关闭 WiFi 开关（认证未被账号密码拒绝，允许重置）")
         _wifi_off()
+        tlog("WiFi 已关闭，等待 2.0s 后重新打开并连接")
         time.sleep(2.0)
+        tlog("重新开启 WiFi 并连接 %s" % ssid)
         wk, wip = _wait_wifi(ssid)
         if wk == "无线" and wip:
+            tlog("WiFi 重置后拿到无线地址 %s，开始新一轮登录尝试" % wip)
             return _try_exit("无线", wip, _ifindex_for_ip(wip), attempts=2,
                              allow_wifi_reset=False, ssid=ssid, tried=tried)
+        tlog("WiFi 重置后未拿到可用无线地址，放弃重置重试")
+    elif allow_wifi_reset and auth_rejected:
+        tlog("账号密码被认证服务器拒绝（%s），跳过 WiFi 重置自愈" % (_LAST_LOGIN_ERR or "auth_rejected"))
+    tlog("%s出口 %s 处理失败结束（本轮耗时 %s）" % (kind, ip, _dur(time.time() - t0)))
     return "fail", ""
 
 
 def _ensure_online_locked() -> str:
     global _BIND_IP, _BIND_IFIDX
+    t0 = time.time()
     # 清空全局绑定，所有探测/登录都显式传入当前出口 (ip, ifindex)，不与界面状态线程共享可变全局
     _BIND_IP = ""
     _BIND_IFIDX = 0
     prefer_wifi = cfg.get("prefer") == "wifi"
     ssid = cfg.get("wifi_ssid") or "SWPU-EDU"
 
+    tlog("阶段 1：扫描本机可用出口（有线/无线，仅取链路已连接且地址为 Preferred 的网卡）")
     wired_now = next(((ip, idx) for k, ip, idx in _link_entries() if k == "有线"), None)
+    tlog("阶段 1：扫描完成，有线出口=%s，偏好=%s"
+         % (("%s（ifIndex=%s）" % (wired_now[0], wired_now[1])) if wired_now else "无",
+            "WiFi 优先" if prefer_wifi else "有线优先"))
 
     # 有线优先且有线已在线：最快路径（约 0.2s）确认后直接关 WiFi
     if not prefer_wifi and wired_now:
         wip, widx = wired_now
+        tlog("阶段 2：检测到有线 %s，快速检查有线是否已在线（外网探测，单点最长约 1.5~2.5s）" % wip)
+        p0 = time.time()
         if is_online(source_ip=wip, ifindex=widx):
             log("已在线，无需登录（有线 %s）" % wip)
+            tlog("阶段 2：有线已在线，无需登录（在线检查耗时 %s），进入收尾关闭 WiFi" % _dur(time.time() - p0))
             log("已连有线（%s），关闭 WiFi" % wip)
             _wifi_off()
             return "已在线，无需登录（有线 %s）" % wip
+        tlog("阶段 2：有线 %s 当前未在线（在线检查耗时 %s），需要通过认证登录" % (wip, _dur(time.time() - p0)))
+    elif not prefer_wifi:
+        tlog("阶段 1：未检测到有线出口（未插网线或网线已断开），跳过有线快速通道")
 
     def _close_wifi_if_confirmed(msg: str) -> str:
         if not prefer_wifi:
             # 必须在确认有线真实可用之后才关 WiFi，绝不因有线闪一下就把无线掐掉
             log("已连有线，确认外网连通后关闭 WiFi")
+            tlog("收尾：有线外网已确认连通，开始关闭 WiFi 开关")
             _wifi_off()
         return msg
 
@@ -1403,37 +1649,53 @@ def _ensure_online_locked() -> str:
     def _try_wifi_all() -> str:
         wip, widx = _find_kind_ip("无线")
         if wip:
+            tlog("无线流程：检测到现有无线连接 %s（ifIndex=%s），直接尝试该无线出口" % (wip, widx))
             st, msg = _try_exit("无线", wip, widx, attempts=2, allow_wifi_reset=True, ssid=ssid, tried=tried)
             return msg if st == "ok" else ""
         log("未检测到可用无线连接，开启 WiFi 并连接 %s" % ssid)
+        tlog("无线流程：当前无无线地址，准备开启 WiFi 开关并连接 %s" % ssid)
         wk, wip = _wait_wifi(ssid)
         if wk == "无线" and wip:
+            tlog("无线流程：WiFi 已拿到地址 %s，开始在该无线出口上登录" % wip)
             st, msg = _try_exit("无线", wip, _ifindex_for_ip(wip), attempts=3,
                                 allow_wifi_reset=True, ssid=ssid, tried=tried)
             if st == "ok":
                 return msg
+            tlog("无线流程：WiFi 出口登录未成功（status=%s）" % st)
+        else:
+            tlog("无线流程：开启 WiFi 后未拿到可用的无线地址，无线流程结束")
         return ""
 
     if not prefer_wifi:
         if wired_now:
             wip, widx = wired_now
             # 先确认有线 IP 连续 2 秒稳定未闪断，再尝试有线登录；失败立即回退 WiFi（期间 WiFi 保持开启）
+            tlog("阶段 2：有线 %s 正在闪断排查：连续 2 秒检查地址保持不消失" % wip)
             if _link_stable("有线", wip, 2.0):
+                tlog("阶段 3：有线链路稳定通过，开始在有线 %s 上认证" % wip)
                 st, msg = _try_exit("有线", wip, widx, attempts=2, allow_wifi_reset=False, ssid=ssid, tried=tried)
                 if st == "ok":
+                    tlog("阶段 3：有线认证成功，准备收尾")
                     return _close_wifi_if_confirmed(msg)
+                tlog("阶段 3：有线认证未成功（status=%s），转入无线兜底" % st)
+            else:
+                tlog("阶段 2：有线链路不稳定（地址闪断或网线断开），不走有线认证")
             log("有线链路抖动或暂不可达，启用无线兜底（不关闭 WiFi）")
         else:
             log("有线不可用（未插网线或网线已断开），切换到 WiFi 尝试连接")
+        tlog("阶段 4：进入无线兜底流程")
         wmsg = _try_wifi_all()
         if wmsg:
             return wmsg
     else:
+        tlog("阶段 2：偏好为 WiFi 优先，直接进入无线流程")
         wmsg = _try_wifi_all()
         if wmsg:
             return wmsg
+        tlog("阶段 4：WiFi 未成功，尝试有线兜底")
         for k, lip, lidx in _link_entries():
             if k == "有线":
+                tlog("阶段 4：发现有线 %s，尝试有线登录" % lip)
                 st, msg = _try_exit("有线", lip, lidx, attempts=2, tried=tried)
                 if st == "ok":
                     return msg
@@ -1441,17 +1703,28 @@ def _ensure_online_locked() -> str:
     # 放弃前两端终检：先对所有出口快速查一次是否已在线（另一端忙活期间链路可能已恢复）；
     # 再只对本环节尚未尝试过登录的新出口补一次短尝试，两端都不行才放弃（不对刚失败的 IP 反复重登）。
     entries = _link_entries()
+    if entries:
+        tlog("阶段 5：主流程未成功，放弃前终检：先快速检查当前出口 %s 是否已在线"
+             % "、".join("%s %s" % (k, lip) for k, lip, _ in entries))
+    else:
+        tlog("阶段 5：主流程未成功，放弃前终检：当前没有任何可用出口")
     for k, lip, lidx in entries:
+        p0 = time.time()
         if is_online(source_ip=lip, ifindex=lidx):
             msg = "已在线，无需登录（%s %s）" % (k, lip)
             log(msg)
+            tlog("阶段 5：终检发现在线出口 %s %s（检查耗时 %s）" % (k, lip, _dur(time.time() - p0)))
             if k == "有线":
                 return _close_wifi_if_confirmed(msg)
             return msg
+    if entries:
+        tlog("阶段 5：快速终检均未在线，对尚未尝试过登录的出口补一次短尝试（已尝试过：%s）"
+             % ("、".join("%s %s" % (k, lip) for k, lip in sorted(tried)) or "无"))
     for want_kind in (("无线", "有线") if prefer_wifi else ("有线", "无线")):
         for k, lip, lidx in entries:
             if k != want_kind or (k, lip) in tried:
                 continue
+            tlog("阶段 5：补登尝试 %s %s（attempts=1）" % (k, lip))
             st, msg = _try_exit(k, lip, lidx, attempts=1, allow_wifi_reset=False, ssid=ssid, tried=tried)
             if st == "ok":
                 if k == "有线":
@@ -1459,8 +1732,10 @@ def _ensure_online_locked() -> str:
                 return msg
     if entries:
         log("有线和无线两端均已尝试但未成功，暂时放弃，等待下次网络事件触发")
+        tlog("========== 结论：有线和无线均已尝试但未成功，暂时放弃（本轮累计 %s） ==========" % _dur(time.time() - t0))
         return "多次登录未成功，请检查账号密码、无线信号或网线连接（详见日志）"
     log("有线和无线两端均无可用出口，本次放弃，等待下次触发（插网线或开 WiFi 会自动再试）")
+    tlog("========== 结论：未检测到可用网卡（有线/无线），本次放弃（本轮累计 %s） ==========" % _dur(time.time() - t0))
     return "未检测到可用网卡（有线/无线），请检查连接后重试"
 
 
@@ -4500,9 +4775,17 @@ def _acquire_headless_mutex() -> bool:
 
 
 def main():
+    t_main = time.time()
     load_config()
     args = sys.argv[1:]
     headless = "--headless" in args
+    try:
+        log("程序启动：版本 v%s，模式=%s，参数=%s，管理员=%s，进程创建至今 %s（含解包/启动）"
+            % (APP_VERSION, "后台静默" if headless else "图形界面",
+               (" ".join(args) if args else "无"), "是" if _is_admin() else "否",
+               _dur(_process_age())))
+    except Exception:
+        pass
 
     if "--register-task" in args:
         # 提权后重新进入：注册最高权限任务后退出（解锁「自动开 WiFi」）
@@ -4551,13 +4834,13 @@ def main():
             if stamp is not None and stamp.get("high"):
                 r = _run_hidden(["schtasks", "/run", "/tn", _AUTOSTART_TASK], timeout=10)
                 if r.returncode == 0:
-                    log("非管理员后台调用，已转交最高权限计划任务执行检测")
+                    log("非管理员后台调用，已转交最高权限计划任务执行检测（进程创建至今 %s）" % _dur(_process_age()))
                     return
                 _clear_task_stamp()  # 标记失效（任务被外部删了）：清理后下次重新核验
             elif stamp is None and autostart_is_high():
                 r = _run_hidden(["schtasks", "/run", "/tn", _AUTOSTART_TASK], timeout=10)
                 if r.returncode == 0:
-                    log("非管理员后台调用，已转交最高权限计划任务执行检测")
+                    log("非管理员后台调用，已转交最高权限计划任务执行检测（进程创建至今 %s）" % _dur(_process_age()))
                     return
         except Exception:
             pass
@@ -4589,6 +4872,7 @@ def main():
         threading.Thread(target=_ensure_autostart_interactive, daemon=True).start()
 
     result = ensure_online(wait_mutex=(0.0 if headless else 30.0))
+    tlog("主流程已返回结果（程序启动至今 %s）：%s" % (_dur(_process_age()), result))
     if headless:
         # 后台自动连接（计划任务触发）：重要结果弹系统通知，其余保持静默
         if result.startswith("登录成功"):
