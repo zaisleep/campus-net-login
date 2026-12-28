@@ -676,39 +676,86 @@ def pick_update_asset(info):
     return exes[0] if exes else None
 
 
-def download_update(url: str, dest: str, progress=None, timeout: float = 15.0, cancel=None):
+_UPDATE_MIRRORS = ("https://gh-proxy.com/",)
+
+
+def download_update(url: str, dest: str, progress=None, timeout: float = 15.0, cancel=None,
+                    direct_budget: float = 12.0):
     """下载新版 exe 到 dest。progress(已下载字节, 总字节) 回调（总字节可能为 0）。
 
-    先写 dest.part，校验 MZ 头与大小后原子改名，避免半截文件误覆盖。
-    cancel 为 threading.Event：置位后中止下载并清理临时文件，返回 False。
+    直连 GitHub 经常只有几十 KB/s：先直连下载最多 direct_budget 秒，没下完就保留已下载部分，
+    用 Range 断点续传切到加速镜像继续（镜像不支持 Range 返回 200 时自动重头来写，不会拼坏文件）。
+    先写 dest.part，校验 MZ 头与大小后原子改名。cancel 置位时中止并清理临时文件，返回 False。
     """
     if not url:
         return False
     part = dest + ".part"
+    candidates = [url]
+    for m in _UPDATE_MIRRORS:
+        candidates.append(m + url)
+    overall_deadline = time.time() + 1800.0  # 全局兜底 30 分钟，不无限挂死
     try:
-        req = urllib.request.Request(
-            url, headers={"User-Agent": "CampusLogin/%s" % APP_VERSION})
-        got = 0
-        with urllib.request.urlopen(req, timeout=timeout) as r, open(part, "wb") as f:
-            total = int(r.headers.get("Content-Length") or 0)
-            while True:
-                if cancel is not None and cancel.is_set():
-                    raise InterruptedError("用户取消更新")
-                chunk = r.read(64 * 1024)
-                if not chunk:
-                    break
-                got += len(chunk)
-                if got > 200 * 1024 * 1024:
-                    raise ValueError("更新文件过大")
-                f.write(chunk)
-                if progress:
-                    progress(got, total)
-        with open(part, "rb") as f:
-            is_exe = f.read(2) == b"MZ"
-        if not is_exe or got < 100 * 1024:
-            raise ValueError("不是有效的程序文件")
-        os.replace(part, dest)
-        return True
+        if os.path.exists(part):
+            os.remove(part)
+        attempt = 0
+        while attempt < 5 and time.time() < overall_deadline:
+            if cancel is not None and cancel.is_set():
+                raise InterruptedError("用户取消更新")
+            u = candidates[min(attempt, len(candidates) - 1)]
+            attempt += 1
+            is_last = (attempt >= 4)
+            deadline = (time.time() + 600.0) if is_last else (time.time() + direct_budget)
+            got = os.path.getsize(part) if os.path.exists(part) else 0
+            headers = {"User-Agent": "CampusLogin/%s" % APP_VERSION}
+            if got > 0:
+                headers["Range"] = "bytes=%d-" % got
+            req = urllib.request.Request(u, headers=headers)
+            switch = False
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    status = getattr(r, "status", None) or r.getcode() or 200
+                    if got > 0 and status == 206:
+                        cr = str(r.headers.get("Content-Range") or "")
+                        total = int(cr.split("/")[-1]) if "/" in cr and cr.split("/")[-1].isdigit() else 0
+                        mode = "ab"
+                    else:
+                        # 不支持续传或服务端忽略 Range：从头覆盖写，避免半截前缀污染
+                        got = 0
+                        total = int(r.headers.get("Content-Length") or 0)
+                        mode = "wb"
+                    with open(part, mode) as f:
+                        while True:
+                            if cancel is not None and cancel.is_set():
+                                raise InterruptedError("用户取消更新")
+                            if time.time() > deadline and not is_last:
+                                switch = True
+                                break
+                            if time.time() > overall_deadline:
+                                raise TimeoutError("下载超时")
+                            chunk = r.read(64 * 1024)
+                            if not chunk:
+                                break
+                            got += len(chunk)
+                            if got > 200 * 1024 * 1024:
+                                raise ValueError("更新文件过大")
+                            f.write(chunk)
+                            if progress:
+                                progress(got, total)
+            except InterruptedError:
+                raise
+            except Exception:
+                # 当前源超时/断流：有残留则下一轮带 Range 换镜像续传
+                switch = True
+            if switch:
+                continue
+            with open(part, "rb") as f:
+                head = f.read(2)
+            real = os.path.getsize(part)
+            if head != b"MZ" or real < 100 * 1024 or (total > 0 and real != total):
+                raise ValueError("不是有效的程序文件或大小不完整")
+            os.replace(part, dest)
+            return True
+        raise TimeoutError("多次尝试仍未下载完成")
     except Exception:
         try:
             if os.path.exists(part):
@@ -3731,6 +3778,7 @@ class _ConfigUI:
         self._q = queue.Queue()
         threading.Thread(target=self._bg_status, daemon=True).start()
         self._poll_job = self.root.after(1000, self._poll_status)
+        self._silent_job = self.root.after(1800, self._silent_check_update)
 
     def _apply_nav_style(self):
         for name, nav in self._tabs.items():
@@ -3844,6 +3892,8 @@ class _ConfigUI:
             elif isinstance(item, tuple) and len(item) == 2 and item[0] == "update":
                 # 更新检查结果（后台线程回传）
                 self._apply_update_result(item[1])
+            elif isinstance(item, tuple) and len(item) == 2 and item[0] == "update_silent":
+                self._apply_silent_update_result(item[1])
             elif isinstance(item, tuple) and len(item) == 2 and item[0] == "update_progress":
                 dlg = getattr(self, "_update_dlg", None)
                 if dlg is not None:
@@ -4045,6 +4095,39 @@ class _ConfigUI:
             "check_url": self.ent_check.get().strip() or CHECK_URL,
             "prefer": "wifi" if self.cmb_prefer.get().strip() == "无线网络优先" else "wired",
         }
+
+    def _silent_check_update(self):
+        """打开软件后后台静默查一次更新：有新版直接把按钮变为「立即更新」，无新版/失败不打扰界面"""
+        try:
+            if not self.root.winfo_exists() or getattr(self, "_updating", False):
+                return
+        except Exception:
+            return
+        self._updating = True
+        self._silent_updating = True
+        threading.Thread(target=self._silent_update_bg, daemon=True).start()
+
+    def _silent_update_bg(self):
+        self._q.put(("update_silent", check_latest(GITHUB_OWNER, GITHUB_REPO)))
+
+    def _apply_silent_update_result(self, info):
+        if not getattr(self, "_silent_updating", False):
+            return
+        self._silent_updating = False
+        self._updating = False
+        try:
+            self.btn_update.configure(text="检查更新", fg=P["txt"], cursor="hand2")
+            self.btn_update.bind("<Button-1>", lambda _e: self._check_update())
+            if info and _ver_tuple(info["tag"]) > _ver_tuple(APP_VERSION):
+                new_ver = info["tag"].lstrip("v")
+                asset = pick_update_asset(info)
+                if asset and getattr(sys, "frozen", False):
+                    self.lbl_ver.configure(text="当前版本 v%s → 新版 v%s" % (APP_VERSION, new_ver))
+                    self._pending_update = info
+                    self.btn_update.configure(text="立即更新", fg=P["ok"], cursor="hand2")
+                    self.btn_update.bind("<Button-1>", lambda _e: self._start_update())
+        except Exception:
+            pass
 
     def _check_update(self):
         """手动检查更新：后台查 GitHub 最新 Release，不阻塞界面"""
