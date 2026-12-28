@@ -31,6 +31,8 @@ import os
 import re
 import shutil
 import socket
+import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -48,7 +50,7 @@ from tkinter import ttk
 
 # ============ 目录与默认配置 ============
 APP_NAME = "登录器"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.1"
 GITHUB_OWNER = "zaisleep"   # GitHub 用户名（更新检查用）
 GITHUB_REPO = "campus-net-login"
 _BASE_DIR = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
@@ -264,7 +266,9 @@ _IP_ADAPTER_ADDRESSES._fields_ = [
     ("ZoneIndices", ctypes.c_ulong * 16), ("FirstPrefix", ctypes.c_void_p)]
 
 
-def _link_candidates():
+def _link_entries():
+    """[(kind, ip, ifIndex)]：只收集 OperStatus=1 且 DAD 状态为 Preferred(4) 的 IPv4。
+    排除有线闪断后残留的旧 DHCP 废弃地址（DadState=3 Deprecated），避免拿失效 IP 去登录或误关 WiFi。"""
     out = []
     try:
         size = ctypes.c_ulong(64 * 1024)
@@ -283,21 +287,38 @@ def _link_candidates():
             name = ((a.FriendlyName or "") + " " + (a.Description or "")).lower()
             if any(w in name for w in _VIRTUAL_HINTS):
                 continue
-            ip = ""
             q = a.FirstUnicastAddress
             while q:
-                raw = ctypes.string_at(q.contents.Address.lpSockaddr, 16)
-                if raw[0] == socket.AF_INET:
-                    cand = socket.inet_ntoa(raw[4:8])
-                    if not cand.startswith(("169.254.", "127.")):
-                        ip = cand
-                        break
+                try:
+                    u = q.contents
+                    if int(u.DadState) != 4:   # 仅 Preferred(4)，跳过 Deprecated(3)/Tentative(1)
+                        q = u.Next
+                        continue
+                    raw = ctypes.string_at(u.Address.lpSockaddr, 16)
+                    if raw[0] == socket.AF_INET:
+                        cand = socket.inet_ntoa(raw[4:8])
+                        if not cand.startswith(("169.254.", "127.")):
+                            out.append(("有线" if a.IfType == 6 else "无线", cand, int(a.IfIndex)))
+                            break
+                except Exception:
+                    pass
                 q = q.contents.Next
-            if ip:
-                out.append(("有线" if a.IfType == 6 else "无线", ip))
     except Exception:
         return out
     return out
+
+
+def _link_candidates():
+    return [(k, ip) for k, ip, _ in _link_entries()]
+
+
+def _ifindex_for_ip(ip: str) -> int:
+    if not ip:
+        return 0
+    for _k, lip, idx in _link_entries():
+        if lip == ip:
+            return idx
+    return 0
 
 
 def wired_present():
@@ -362,6 +383,9 @@ def pick_link():
 
 # ============ 网络与 srun 认证协议 ============
 _BIND_IP = ""
+_BIND_IFIDX = 0
+_LAST_LOGIN_ERR = ""
+_IP_UNICAST_IF = 31   # Windows IP_UNICAST_IF：在 connect() 之前固定出口网卡（需 htonl 网络字节序的 ifIndex）
 _LINK_DOWN_ERRNOS = {10050, 10051, 10065, 10053, 10054, 10060, 10061}
 
 
@@ -370,22 +394,56 @@ def _is_link_down(exc: Exception) -> bool:
     return getattr(e, "errno", None) in _LINK_DOWN_ERRNOS
 
 
-def _http_fetch(url: str, timeout: float, source_ip: str = ""):
-    """GET 并跟随最多 3 次跳转，返回 (状态码, 最终地址, 文本)"""
-    src = (source_ip, 0) if source_ip else None
+def _open_bound_socket(host: str, port: int, timeout: float, source_ip: str = "", ifindex: int = 0):
+    """在 connect 之前设置 IP_UNICAST_IF + bind 源 IP，确保流量只走指定网卡，绝不改走系统默认路由。"""
+    last = None
+    infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    for af, st, proto, _canon, sa in infos:
+        s = None
+        try:
+            s = socket.socket(af, st, proto)
+            s.settimeout(timeout)
+            if ifindex:
+                try:
+                    s.setsockopt(socket.IPPROTO_IP, _IP_UNICAST_IF, struct.pack("!I", int(ifindex)))
+                except OSError:
+                    pass  # 旧系统不支持时仍有 source_ip bind 兜底
+            if source_ip:
+                s.bind((source_ip, 0))
+            s.connect(sa)
+            return s
+        except OSError as e:
+            last = e
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+    raise last or OSError("连接失败")
+
+
+def _http_fetch(url: str, timeout: float, source_ip: str = "", ifindex: int = 0):
+    """GET 并跟随最多 3 次跳转，返回 (状态码, 最终地址, 文本)。
+    若指定 source_ip/ifindex，所有跳转请求均严格走该网卡，失败抛异常（绝不回退到其它网卡）。"""
     status, final_url, text = 0, url, ""
     for _ in range(4):
         u = urllib.parse.urlparse(url)
         host = u.hostname or ""
         port = u.port or (443 if u.scheme == "https" else 80)
-        cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
-        conn = cls(host, port, timeout=timeout, source_address=src)
+        sock = _open_bound_socket(host, port, timeout, source_ip, ifindex)
         try:
+            if u.scheme == "https":
+                ctx = ssl.create_default_context()
+                sock = ctx.wrap_socket(sock, server_hostname=host)
             path = u.path or "/"
             if u.query:
                 path += "?" + u.query
-            conn.request("GET", path, headers={"User-Agent": "Mozilla/5.0"})
-            resp = conn.getresponse()
+            host_hdr = host if port in (80, 443) else "%s:%d" % (host, port)
+            req = ("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n"
+                   % (path, host_hdr)).encode("ascii", "ignore")
+            sock.sendall(req)
+            resp = http.client.HTTPResponse(sock)
+            resp.begin()
             status = resp.status
             final_url = url
             location = resp.getheader("Location")
@@ -395,17 +453,25 @@ def _http_fetch(url: str, timeout: float, source_ip: str = ""):
             text = resp.read(8000).decode("utf-8", "replace")
             return status, final_url, text
         finally:
-            conn.close()
+            try:
+                sock.close()
+            except Exception:
+                pass
     return status, final_url, text
 
 
-def http_get(url: str, timeout: float) -> str:
-    try:
-        return _http_fetch(url, timeout, _BIND_IP)[2]
-    except OSError:
-        if _BIND_IP:
-            return _http_fetch(url, timeout, "")[2]
-        raise
+def _resolve_bind(source_ip, ifindex: int):
+    """source_ip=None 表示沿用旧全局 _BIND_IP（兼容旧调用）；显式传 "" 表示不绑定。"""
+    if source_ip is None:
+        sip = _BIND_IP
+        idx = ifindex or (_BIND_IFIDX if sip else 0)
+        return sip, idx
+    return source_ip, (ifindex or (0 if not source_ip else _ifindex_for_ip(source_ip)))
+
+
+def http_get(url: str, timeout: float, source_ip=None, ifindex: int = 0) -> str:
+    sip, idx = _resolve_bind(source_ip, ifindex)
+    return _http_fetch(url, timeout, sip, idx)[2]
 
 
 def parse_jsonp(raw: str) -> dict:
@@ -420,11 +486,11 @@ def portal_base() -> str:
     return cfg.get("portal") or PORTAL
 
 
-def get_challenge() -> dict:
+def get_challenge(source_ip=None, ifindex: int = 0) -> dict:
     user = cfg["username"] + cfg.get("domain", "")
     url = "%s/cgi-bin/get_challenge?callback=jQuery&username=%s" % (
         portal_base(), urllib.parse.quote(user))
-    return parse_jsonp(http_get(url, 6))
+    return parse_jsonp(http_get(url, 5, source_ip=source_ip, ifindex=ifindex))
 
 
 def srun_b64(data: bytes) -> str:
@@ -501,40 +567,58 @@ _PROBE_TIMEOUT = 1.5  # 外网探测单次超时：实测正常 0.6s 内返回�
                       # 同时把命中不可达 CDN 节点时的等待从 3s 压到 1.5s（总耗时更稳）
 
 
-def is_online() -> bool:
-    url = cfg.get("check_url") or CHECK_URL
+def _probe_once(url: str, timeout: float, sip: str, idx: int, builtin: str = "") -> bool:
     try:
-        status, final_url, raw = _http_fetch(url, _PROBE_TIMEOUT, _BIND_IP)
+        status, final_url, raw = _http_fetch(url, timeout, sip, idx)
     except Exception:
-        if not _BIND_IP:
-            return False
-        try:
-            status, final_url, raw = _http_fetch(url, _PROBE_TIMEOUT, "")
-        except Exception:
-            return False
-    data = raw.lower()
+        return False  # 严格只认绑定网卡的结果，不回退到其它网卡
     if status not in (200, 204):
         return False
     h1 = (urllib.parse.urlparse(url).hostname or "").lower()
     h2 = (urllib.parse.urlparse(final_url).hostname or "").lower()
-    same_host = _same_host(h1, h2)
+    if not _same_host(h1, h2):   # 被校园网认证页劫持跳转 → 未在线
+        return False
+    data = raw.lower()
+    if builtin == "204":
+        return status == 204
+    if builtin == "baidu":
+        return status == 200 and ("baidu" in data or "百度" in data) and "srun_portal" not in data
     kw = (cfg.get("check_keyword") or "").strip().lower()
     if kw:
-        return same_host and kw in data
+        return kw in data
     if status == 204:
-        return same_host
+        return True
     captive_markers = ("srun_portal", "srun_bx1", "ac_id", "get_challenge",
-                       "challenge", "认证", "登录", "上网认证", "拨号",
-                       "portal", "校园网", "请登录", "上网登录")
+                       "challenge", "上网认证", "请登录", "上网登录", "portal")
     if any(m in data for m in captive_markers):
         return False
     if h1.endswith("baidu.com"):
-        if "baidu" not in data and "百度" not in data:
-            return False
-    elif h1.endswith("msftconnecttest.com"):
-        if "microsoft connect test" not in data:
-            return False
-    return len(data) >= 8 and same_host
+        return "baidu" in data or "百度" in data
+    if h1.endswith("msftconnecttest.com"):
+        return "microsoft connect test" in data
+    return len(data) >= 8
+
+
+def is_online(source_ip=None, ifindex: int = 0) -> bool:
+    """严格经指定网卡探测外网。先走 0.1s 级国内探测点（msftconnecttest 境外 CDN 实测约 2s 常超 1.5s 超时，易误判已在线为掉线）。"""
+    sip, idx = _resolve_bind(source_ip, ifindex)
+    user_url = cfg.get("check_url") or CHECK_URL
+    probes = [
+        ("http://connect.rom.miui.com/generate_204", 1.5, "204"),
+        ("http://www.baidu.com", 1.5, "baidu"),
+        (user_url, 2.5, ""),
+    ]
+    # 若用户自定义了非默认探测地址，把它放到最前尊重配置
+    if "msftconnecttest.com" not in (user_url or "") and user_url not in ("http://www.baidu.com",):
+        probes = [(user_url, 2.5, ""), probes[0], probes[1]]
+    seen = set()
+    for u, t, kind in probes:
+        if u in seen:
+            continue
+        seen.add(u)
+        if _probe_once(u, t, sip, idx, kind):
+            return True
+    return False
 
 
 def _ver_tuple(v: str):
@@ -674,14 +758,21 @@ def stage_update(new_exe: str, target_exe: str, restart_args=("--config",)) -> b
         return False
 
 
-def login() -> bool:
+def login(source_ip=None, ifindex: int = 0) -> bool:
+    global _LAST_LOGIN_ERR
+    _LAST_LOGIN_ERR = ""
     # sign_error 多为并发登录 / challenge 被顶掉导致的瞬时失败：换新 challenge 重试一次，不把中间失败写进日志
+    sip, idx = _resolve_bind(source_ip, ifindex)
     for attempt in range(2):
         try:
-            ch = get_challenge()
+            ch = get_challenge(source_ip=sip, ifindex=idx)
             token = ch["challenge"]
             ip = ch.get("client_ip") or ch.get("online_ip") or ""
             if not ip or not token:
+                return False
+            if sip and ip and ip != sip:
+                # challenge 返回的客户端 IP 与当前绑定网卡 IP 不一致：说明出口串到了别的网卡，拒绝误登
+                log("出口 IP 校验不一致（网卡 %s，认证返回 %s），本次不提交登录" % (sip, ip))
                 return False
             username_full = full_username()
             acid = str(cfg.get("ac_id", "1"))
@@ -699,8 +790,8 @@ def login() -> bool:
                 "captchaId": "", "captchaVal": "", "mac": "", "callback": "jQuery",
             }
             url = portal_base() + "/cgi-bin/srun_portal?" + urllib.parse.urlencode(params)
-            res = parse_jsonp(http_get(url, 8))
-            if res.get("error") == "ok":
+            res = parse_jsonp(http_get(url, 8, source_ip=sip, ifindex=idx))
+            if res.get("error") == "ok" or res.get("suc_msg") == "ip_already_online_error":
                 if res.get("suc_msg") == "ip_already_online_error":
                     log("已在线，无需重复登录（IP: %s）" % ip)
                 else:
@@ -710,12 +801,15 @@ def login() -> bool:
             if err == "sign_error" and attempt == 0:
                 time.sleep(0.5)
                 continue
+            _LAST_LOGIN_ERR = str(err or "login_failed")
             log("登录失败：%s" % (res.get("error_msg") or err))
             return False
         except Exception as e:
             if _is_link_down(e):
+                _LAST_LOGIN_ERR = "link_down"
                 log("登录失败：本地链路不可达")
             else:
+                _LAST_LOGIN_ERR = "exception"
                 log("登录失败：%s" % e)
             return False
     return False
@@ -814,37 +908,38 @@ NO_LINK_GIVEUP = 6  # 无任何活动网卡时快速放弃的观察窗口（秒�
 WIFI_CONNECT_WAIT = 40  # 开启 WiFi 后等待无线出口就绪的最长时间（秒）
 
 
-def _wait_link(prefer_wifi: bool):
-    """等待出口就绪，返回 (kind, ip)。
-    无任何活动网卡：观察 6 秒就放弃；网卡在途（DHCP 慢）：等满 30 秒后再给 30 秒。"""
-    no_adapter_since = None
-    deadline = time.time() + LINK_WAIT
+def _find_kind_ip(kind: str):
+    """返回该类型（有线/无线）首个 Preferred 地址 (ip, ifIndex)，无则 ("", 0)。"""
+    for k, ip, idx in _link_entries():
+        if k == kind:
+            return ip, idx
+    return "", 0
+
+
+def _link_still_valid(kind: str, ip: str) -> bool:
+    for k, lip, _idx in _link_entries():
+        if k == kind and lip == ip:
+            return True
+    return False
+
+
+def _ip_still_present(ip: str) -> bool:
+    for _k, lip, _idx in _link_entries():
+        if lip == ip:
+            return True
+    return False
+
+
+def _link_stable(kind: str, ip: str, seconds: float) -> bool:
+    """在 seconds 秒内同一类型同一 IP 始终存在（排除有线 1~2 秒闪断冒充稳定连接）。"""
+    deadline = time.time() + seconds
     while time.time() < deadline:
-        kind, ip = pick_link()
-        if kind == "有线":
-            return kind, ip
-        if kind == "无线":
-            # 有线优先模式且有线还插着：多半是刚插线/刚开机，等它拿地址，别急着用无线登录顶掉有线会话
-            if (not prefer_wifi) and wired_present() and (deadline - time.time()) > 5:
-                time.sleep(1)
-                continue
-            return kind, ip
-        if _active_adapter_present():
-            no_adapter_since = None
-        elif no_adapter_since is None:
-            no_adapter_since = time.time()
-        elif time.time() - no_adapter_since >= NO_LINK_GIVEUP:
-            return "", ""
-        time.sleep(1)
-    # 30 秒还没拿到 IP，但网卡仍在途（慢 DHCP）：再宽限一轮
-    if _active_adapter_present():
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            kind, ip = pick_link()
-            if kind:
-                return kind, ip
-            time.sleep(1)
-    return "", ""
+        if not _link_still_valid(kind, ip):
+            return False
+        if kind == "有线" and not wired_present():
+            return False
+        time.sleep(min(0.4, max(0.05, deadline - time.time())))
+    return _link_still_valid(kind, ip) and (kind != "有线" or wired_present())
 
 
 def _wlan_iface_info():
@@ -1001,6 +1096,43 @@ def _wlan_set_radio(on: bool) -> bool:
         return False
 
 
+def _decode_console(raw: bytes) -> str:
+    raw = raw or b""
+    for enc in ("utf-8", "mbcs"):
+        try:
+            return raw.decode(enc)
+        except Exception:
+            pass
+    return raw.decode("utf-8", "replace")
+
+
+def _portal_tcp_ok(source_ip: str, ifindex: int, timeout: float = 1.5) -> bool:
+    """TCP 直连校园网认证服务器（不需要认证通过），验证该网卡到 Portal 的三层链路真实可达。"""
+    try:
+        u = urllib.parse.urlparse(portal_base())
+        host = u.hostname or "172.16.245.50"
+        port = u.port or (443 if u.scheme == "https" else 80)
+        s = _open_bound_socket(host, port, timeout, source_ip, ifindex)
+        try:
+            s.close()
+        except Exception:
+            pass
+        return True
+    except Exception:
+        return False
+
+
+def _wait_portal_ready(source_ip: str, ifindex: int, seconds: float) -> bool:
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if not _ip_still_present(source_ip):
+            return False
+        if _portal_tcp_ok(source_ip, ifindex, timeout=1.5):
+            return _ip_still_present(source_ip)
+        time.sleep(0.5)
+    return False
+
+
 def _enable_wifi(ssid: str) -> bool:
     """打开 WiFi 开关（无线电）并连接指定 SSID（须已保存过该网络的凭据）。不动无线网卡本身。"""
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -1017,7 +1149,7 @@ def _enable_wifi(ssid: str) -> bool:
             if r.returncode == 0:
                 return True
             time.sleep(1)
-        out = ((r.stderr or r.stdout or b"").decode("mbcs", "replace") if r else "").strip()
+        out = _decode_console(r.stderr or r.stdout or b"").strip() if r else ""
         log("连接 WiFi %s 失败：%s" % (ssid, out[:120] or ("rc=%d" % (r.returncode if r else -1))))
         return False
     except Exception as e:
@@ -1026,17 +1158,19 @@ def _enable_wifi(ssid: str) -> bool:
 
 
 def _wait_wifi(ssid: str):
-    """开启 WiFi 并等待出口就绪，返回 (kind, ip)。
-    等待期间若出现有线出口（用户插回了网线）也一并返回，交给调用方按有线处理。"""
+    """开启 WiFi 并等待无线出口就绪（Preferred IP + 到认证服务器 TCP 可达），返回 (kind, ip)。
+    只有拿到 IP 但三层链路尚未就绪（例如刚关联上 AP 还在走安全状态机/DHCP 收敛）不会提前返回。"""
     if not _enable_wifi(ssid):
         return "", ""
     deadline = time.time() + WIFI_CONNECT_WAIT
     while time.time() < deadline:
-        for kind, ip in _link_candidates():
-            if kind:
-                return kind, ip
-        time.sleep(1)
-    return "", ""
+        for kind, wip, widx in _link_entries():
+            if kind == "无线" and _portal_tcp_ok(wip, widx, timeout=1.5):
+                return "无线", wip
+        time.sleep(0.8)
+    # 超时但已有无线 Preferred IP：仍交给调用方尝试，不空等返回空
+    wip, _idx = _find_kind_ip("无线")
+    return ("无线", wip) if wip else ("", "")
 
 
 def _wifi_off() -> None:
@@ -1053,9 +1187,9 @@ def _wifi_off() -> None:
         log("关闭 WiFi 失败（WlanSetInterface radio_state 被拒）")
 
 
-def needs_login() -> bool:
+def needs_login(source_ip=None, ifindex: int = 0) -> bool:
     """「需要登录吗」判定：外网探测失败（断网 / 被认证页劫持 / 会话被踢）即需要登录。"""
-    return not is_online()
+    return not is_online(source_ip=source_ip, ifindex=ifindex)
 
 
 _ONLINE_MUTEX = None
@@ -1099,9 +1233,10 @@ def _release_online_mutex() -> None:
         pass
 
 
-def ensure_online() -> str:
-    """确保当前在线（同一时间只允许一个检测/登录流程，避免并发互踢），返回本次结果文案。"""
-    if not _acquire_online_mutex():
+def ensure_online(wait_mutex: float = 45.0) -> str:
+    """确保当前在线（同一时间只允许一个检测/登录流程，避免并发互踢），返回本次结果文案。
+    后台计划任务触发传 wait_mutex=0：已有检测在执行时直接跳过，不在有线抖动期间排队重复登录。"""
+    if not _acquire_online_mutex(wait_sec=wait_mutex):
         log("已有连接检测在执行，跳过本次重复连接")
         return "已有连接检测在执行，请稍候"
     try:
@@ -1110,50 +1245,127 @@ def ensure_online() -> str:
         _release_online_mutex()
 
 
-def _ensure_online_locked() -> str:
-    global _BIND_IP
-    _BIND_IP = ""
-    prefer_wifi = cfg.get("prefer") == "wifi"
-    kind, ip = _wait_link(prefer_wifi)
-    if kind == "有线":
-        # 有线已连：主动关闭 WiFi（省电、避免双网），不打开 WiFi
-        # 无线优先模式不动 WiFi，避免「偏好无线却把无线关了」的自相矛盾
-        if not prefer_wifi:
-            log("已连有线（%s），关闭 WiFi" % ip)
-            _wifi_off()
-    elif not kind:
-        # 既没插网线、也没开 WiFi：主动打开 WiFi 并连接校园网
-        ssid = cfg.get("wifi_ssid") or "SWPU-EDU"
-        log("未检测到有线/无线出口，尝试开启 WiFi 并连接 %s" % ssid)
-        kind, ip = _wait_wifi(ssid)
-        if kind == "有线":
-            # 等 WiFi 期间用户插回了网线：按有线优先处理，关掉 WiFi
-            log("检测到有线（%s），关闭 WiFi" % ip)
-            _wifi_off()
-    if not kind:
-        log("无可用出口（未连接有线/无线），等待下次触发")
-        return "未检测到可用网卡（有线/无线），请检查连接后重试"
-    _BIND_IP = ip
-    for attempt in range(3):
-        if not needs_login():
-            log("已在线，无需登录（%s %s）" % (kind, ip))
-            return "已在线，无需登录（%s %s）" % (kind, ip)
-        if login():
-            # 认证已通过：1 秒一次快速确认外网真通；总窗口 8 秒
-            # （旧版 3×2 秒 + 探针 ≈7.8 秒，这里不缩短反而略放宽，portal 放行慢也不会误判）
+def _try_exit(kind: str, ip: str, ifidx: int, attempts: int = 2,
+              allow_wifi_reset: bool = False, ssid: str = ""):
+    """在指定网卡 (ip, ifidx) 上完成「就绪确认 → 在线检查 → 登录 → 本机外网真通确认」。
+    返回 (status, message)：status ∈ ('ok', 'fail', 'link_down')。
+    若 allow_wifi_reset 且认证显示成功但本机外网始终不通，自动关开一次 WiFi 无线电开关再试（模拟手动开关 WiFi 自愈）。"""
+    if not _wait_portal_ready(ip, ifidx, 14.0 if kind == "无线" else 3.0):
+        log("%s %s 尚未连通认证服务器%s" % (kind, ip, "（链路已断开）" if not _ip_still_present(ip) else "（到认证页路径未就绪）"))
+        return ("link_down" if not _ip_still_present(ip) else "fail"), ""
+
+    auth_rejected = False
+    for attempt in range(attempts):
+        if not _link_still_valid(kind, ip):
+            return "link_down", ""
+        if is_online(source_ip=ip, ifindex=ifidx):
+            msg = "已在线，无需登录（%s %s）" % (kind, ip)
+            log(msg)
+            return "ok", msg
+        if login(source_ip=ip, ifindex=ifidx):
+            # 认证通过后必须严格经本机网卡确认外网放行（8 秒内每 0.8 秒探一次）
             deadline = time.time() + 8.0
             while True:
-                time.sleep(1)
-                if not needs_login():
-                    log("登录成功，外网已连通（%s %s）" % (kind, ip))
-                    return "登录成功，外网已连通（%s %s）" % (kind, ip)
+                time.sleep(0.8)
+                if is_online(source_ip=ip, ifindex=ifidx):
+                    msg = "登录成功，外网已连通（%s %s）" % (kind, ip)
+                    log(msg)
+                    return "ok", msg
                 if time.time() >= deadline:
                     break
-            log("登录通过但外网未连通，稍后重试")
-        if attempt < 2:  # 最后一轮失败后不再空等，直接报错退出
-            time.sleep(4 * (attempt + 1))
-    log("多次登录未成功，等待下次触发（%s %s）" % (kind, ip))
-    return "多次登录未成功，请检查账号密码与认证参数（详见日志）"
+            log("认证已受理，但本机经%s %s 外网仍不通（第 %d/%d 次）" % (kind, ip, attempt + 1, attempts))
+        else:
+            err = (_LAST_LOGIN_ERR or "")
+            if err in ("username_error", "password_error", "auth_fail", "user_not_exist"):
+                auth_rejected = True
+            if not _link_still_valid(kind, ip):
+                return "link_down", ""
+        if attempt < attempts - 1:
+            time.sleep(1.5)
+
+    if allow_wifi_reset and kind == "无线" and not auth_rejected:
+        # 只重置一次（递归时 allow_wifi_reset=False），避免密码错误或死循环反复开关 WiFi
+        log("WiFi 认证后外网仍未放通，自动关闭并重新打开 WiFi 开关后重试（非禁用网卡）")
+        _wifi_off()
+        time.sleep(2.0)
+        wk, wip = _wait_wifi(ssid)
+        if wk == "无线" and wip:
+            return _try_exit("无线", wip, _ifindex_for_ip(wip), attempts=2,
+                             allow_wifi_reset=False, ssid=ssid)
+    return "fail", ""
+
+
+def _ensure_online_locked() -> str:
+    global _BIND_IP, _BIND_IFIDX
+    # 清空全局绑定，所有探测/登录都显式传入当前出口 (ip, ifindex)，不与界面状态线程共享可变全局
+    _BIND_IP = ""
+    _BIND_IFIDX = 0
+    prefer_wifi = cfg.get("prefer") == "wifi"
+    ssid = cfg.get("wifi_ssid") or "SWPU-EDU"
+
+    wired_now = next(((ip, idx) for k, ip, idx in _link_entries() if k == "有线"), None)
+
+    # 有线优先且有线已在线：最快路径（约 0.2s）确认后直接关 WiFi
+    if not prefer_wifi and wired_now:
+        wip, widx = wired_now
+        if is_online(source_ip=wip, ifindex=widx):
+            log("已在线，无需登录（有线 %s）" % wip)
+            log("已连有线（%s），关闭 WiFi" % wip)
+            _wifi_off()
+            return "已在线，无需登录（有线 %s）" % wip
+
+    def _close_wifi_if_confirmed(msg: str) -> str:
+        if not prefer_wifi:
+            # 必须在确认有线真实可用之后才关 WiFi，绝不因有线闪一下就把无线掐掉
+            log("已连有线，确认外网连通后关闭 WiFi")
+            _wifi_off()
+        return msg
+
+    def _try_wifi_all() -> str:
+        wip, widx = _find_kind_ip("无线")
+        if wip:
+            st, msg = _try_exit("无线", wip, widx, attempts=2, allow_wifi_reset=True, ssid=ssid)
+            return msg if st == "ok" else ""
+        log("未检测到可用无线连接，开启 WiFi 并连接 %s" % ssid)
+        wk, wip = _wait_wifi(ssid)
+        if wk == "无线" and wip:
+            st, msg = _try_exit("无线", wip, _ifindex_for_ip(wip), attempts=3,
+                                allow_wifi_reset=True, ssid=ssid)
+            if st == "ok":
+                return msg
+        return ""
+
+    if not prefer_wifi:
+        if wired_now:
+            wip, widx = wired_now
+            # 先确认有线 IP 连续 2 秒稳定未闪断，再尝试有线登录；失败立即回退 WiFi（期间 WiFi 保持开启）
+            if _link_stable("有线", wip, 2.0):
+                st, msg = _try_exit("有线", wip, widx, attempts=2, allow_wifi_reset=False, ssid=ssid)
+                if st == "ok":
+                    return _close_wifi_if_confirmed(msg)
+            log("有线链路抖动或暂不可达，启用无线兜底（不关闭 WiFi）")
+        wmsg = _try_wifi_all()
+        if wmsg:
+            return wmsg
+    else:
+        wmsg = _try_wifi_all()
+        if wmsg:
+            return wmsg
+        for k, lip, lidx in _link_entries():
+            if k == "有线":
+                st, msg = _try_exit("有线", lip, lidx, attempts=2)
+                if st == "ok":
+                    return msg
+
+    # 最终兜底再确认一次当前默认出口是否已恢复在线
+    kind, ip = pick_link()
+    if kind:
+        lidx = _ifindex_for_ip(ip)
+        if is_online(source_ip=ip, ifindex=lidx):
+            return "已在线，无需登录（%s %s）" % (kind, ip)
+        return "多次登录未成功，请检查账号密码、无线信号或网线连接（详见日志）"
+    log("无可用出口（未连接有线/无线），等待下次触发")
+    return "未检测到可用网卡（有线/无线），请检查连接后重试"
 
 
 # ============ Windows 右下角系统通知（Shell_NotifyIcon 气泡，无 GUI 依赖） ============
@@ -3553,7 +3765,7 @@ class _ConfigUI:
         while True:
             try:
                 kind, ip = pick_link()
-                online = is_online() if kind else False
+                online = is_online(source_ip=ip, ifindex=_ifindex_for_ip(ip)) if kind else False
                 if (kind, ip, online) != last:
                     last = (kind, ip, online)
                     self._q.put((kind, ip, online))
@@ -4045,7 +4257,7 @@ def main():
         # 正常权限的交互启动：后台确保任务存在/已升级
         threading.Thread(target=_ensure_autostart_interactive, daemon=True).start()
 
-    result = ensure_online()
+    result = ensure_online(wait_mutex=(0.0 if headless else 30.0))
     if headless:
         # 后台自动连接（计划任务触发）：重要结果弹系统通知，其余保持静默
         if result.startswith("登录成功"):
