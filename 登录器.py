@@ -50,7 +50,7 @@ from tkinter import ttk
 
 # ============ 目录与默认配置 ============
 APP_NAME = "登录器"
-APP_VERSION = "1.5.1"
+APP_VERSION = "1.5.2"
 GITHUB_OWNER = "zaisleep"   # GitHub 用户名（更新检查用）
 GITHUB_REPO = "campus-net-login"
 _BASE_DIR = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
@@ -1209,6 +1209,12 @@ def _acquire_online_mutex(wait_sec: float = 45.0) -> bool:
             err = ctypes.get_last_error()
             if not h:
                 return True   # 创建失败不阻塞正常连接
+            if err == 5:      # ERROR_ACCESS_DENIED：互斥体由更高权限进程持有，不视为自己持有
+                try:
+                    k32.CloseHandle(h)
+                except Exception:
+                    pass
+                return False
             if err != 183:    # 非 ERROR_ALREADY_EXISTS：本进程持有
                 _ONLINE_MUTEX = h
                 return True
@@ -1344,6 +1350,8 @@ def _ensure_online_locked() -> str:
                 if st == "ok":
                     return _close_wifi_if_confirmed(msg)
             log("有线链路抖动或暂不可达，启用无线兜底（不关闭 WiFi）")
+        else:
+            log("有线不可用（未插网线或网线已断开），切换到 WiFi 尝试连接")
         wmsg = _try_wifi_all()
         if wmsg:
             return wmsg
@@ -1357,14 +1365,28 @@ def _ensure_online_locked() -> str:
                 if st == "ok":
                     return msg
 
-    # 最终兜底再确认一次当前默认出口是否已恢复在线
-    kind, ip = pick_link()
-    if kind:
-        lidx = _ifindex_for_ip(ip)
-        if is_online(source_ip=ip, ifindex=lidx):
-            return "已在线，无需登录（%s %s）" % (kind, ip)
+    # 放弃前两端终检：遍历有线、无线当前所有有效 IP，先查是否已在线，再按优先级各做一次短登录尝试；两端都不行才放弃
+    entries = _link_entries()
+    for k, lip, lidx in entries:
+        if is_online(source_ip=lip, ifindex=lidx):
+            msg = "已在线，无需登录（%s %s）" % (k, lip)
+            log(msg)
+            if k == "有线":
+                return _close_wifi_if_confirmed(msg)
+            return msg
+    for want_kind in (("无线", "有线") if prefer_wifi else ("有线", "无线")):
+        for k, lip, lidx in entries:
+            if k != want_kind:
+                continue
+            st, msg = _try_exit(k, lip, lidx, attempts=1, allow_wifi_reset=False, ssid=ssid)
+            if st == "ok":
+                if k == "有线":
+                    return _close_wifi_if_confirmed(msg)
+                return msg
+    if entries:
+        log("有线和无线两端均已尝试但未成功，暂时放弃，等待下次网络事件触发")
         return "多次登录未成功，请检查账号密码、无线信号或网线连接（详见日志）"
-    log("无可用出口（未连接有线/无线），等待下次触发")
+    log("有线和无线两端均无可用出口，本次放弃，等待下次触发（插网线或开 WiFi 会自动再试）")
     return "未检测到可用网卡（有线/无线），请检查连接后重试"
 
 
@@ -2442,11 +2464,12 @@ def _load_win_state():
 
 # ============ 开机自动连接（一键计划任务） ============
 _AUTOSTART_TASK = "校园网登录器"
+_LEGACY_TASKS = ("登录器",)  # 早期版本遗留的普通权限同名任务：会抢互斥锁且无权开关 WiFi 无线电，发现即清理
 
 _AUTOSTART_XML = """<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>登录器：登录时、网络接通时、睡眠唤醒时触发一次。在线即退出，需要登录时登录一次。</Description>
+    <Description>登录器：登录时、网络接通或断开时、睡眠唤醒时触发一次。在线即退出，需要登录时登录一次。</Description>
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
@@ -2456,6 +2479,10 @@ _AUTOSTART_XML = """<?xml version="1.0" encoding="UTF-16"?>
     <EventTrigger>
       <Enabled>true</Enabled>
       <Subscription>&lt;QueryList&gt;&lt;Query Id="0" Path="Microsoft-Windows-NetworkProfile/Operational"&gt;&lt;Select Path="Microsoft-Windows-NetworkProfile/Operational"&gt;*[System[(EventID=10000)]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
+    </EventTrigger>
+    <EventTrigger>
+      <Enabled>true</Enabled>
+      <Subscription>&lt;QueryList&gt;&lt;Query Id="3" Path="Microsoft-Windows-NetworkProfile/Operational"&gt;&lt;Select Path="Microsoft-Windows-NetworkProfile/Operational"&gt;*[System[(EventID=10001)]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
     </EventTrigger>
     <EventTrigger>
       <Enabled>true</Enabled>
@@ -2547,6 +2574,25 @@ def _task_exe() -> str:
 def _task_has_wake_trigger() -> bool:
     """计划任务是否已包含「睡眠唤醒」事件触发器。"""
     return "Power-Troubleshooter" in _task_xml()
+
+
+def _task_has_disconnect_trigger() -> bool:
+    """计划任务是否已包含「网络断开(10001)」触发器（拔网线即时触发，不必等连上别的网才响应）。"""
+    xml = _task_xml()
+    return "10001" in xml
+
+
+def _cleanup_legacy_tasks() -> None:
+    """清理旧版遗留的普通权限计划任务，避免它与最高权限任务同时触发、抢互斥锁。"""
+    for name in _LEGACY_TASKS:
+        try:
+            q = _run_hidden(["schtasks", "/query", "/tn", name], timeout=8)
+            if q.returncode == 0:
+                d = _run_hidden(["schtasks", "/delete", "/tn", name, "/f"], timeout=10)
+                if d.returncode == 0:
+                    log("已清理旧版遗留计划任务：%s" % name)
+        except Exception:
+            pass
 
 
 def _norm_path(p: str) -> str:
@@ -2661,6 +2707,7 @@ def autostart_set(enabled: bool):
     """一键开启/关闭「开机自动连接」计划任务，返回 (成功与否, 提示语)"""
     try:
         if enabled:
+            _cleanup_legacy_tasks()
             cmd, args = _autostart_cmd()
             user = "%s\\%s" % (os.environ.get("USERDOMAIN", "") or ".",
                                os.environ.get("USERNAME", ""))
@@ -2680,13 +2727,15 @@ def autostart_set(enabled: bool):
 
 
 def ensure_autostart():
-    """默认开启「开机自动连接」：任务不存在时注册；管理员运行且任务权限不足 / 缺少唤醒触发器 /
+    """默认开启「开机自动连接」：任务不存在时注册；管理员运行且任务权限不足 / 缺少唤醒或断网触发器 /
     路径不是当前 exe 时自动重注册为新版任务。"""
     try:
+        _cleanup_legacy_tasks()
         if not autostart_enabled():
             autostart_set(True)
             return
         if _is_admin() and (not autostart_is_high() or not _task_has_wake_trigger()
+                            or not _task_has_disconnect_trigger()
                             or not _task_matches_exe()):
             autostart_set(True)
     except Exception:
@@ -2696,9 +2745,11 @@ def ensure_autostart():
 def _ensure_autostart_interactive():
     """交互模式后台：注册任务（若不存在）+ 管理员升级 + 非管理员弹一次 UAC 解锁「自动开 WiFi」。"""
     try:
+        _cleanup_legacy_tasks()
         if not autostart_enabled():
             ensure_autostart()
-        need = (not autostart_is_high()) or (not _task_has_wake_trigger()) or (not _task_matches_exe())
+        need = ((not autostart_is_high()) or (not _task_has_wake_trigger())
+                or (not _task_has_disconnect_trigger()) or (not _task_matches_exe()))
         if need:
             if _is_admin():
                 autostart_set(True)
@@ -2711,6 +2762,7 @@ def _ensure_autostart_interactive():
 def uninstall_cleanup():
     """卸载清理：删除「校园网登录器」计划任务 + 清空数据目录。返回清理项列表（供日志）。"""
     done = []
+    _cleanup_legacy_tasks()
     try:
         r = _run_hidden(["schtasks", "/delete", "/tn", _AUTOSTART_TASK, "/f"], timeout=15)
         done.append("计划任务" if r.returncode == 0 else "计划任务(不存在)")
@@ -4176,7 +4228,7 @@ def _acquire_headless_mutex() -> bool:
         err = ctypes.get_last_error()
         if not h:
             return True   # 创建失败不阻塞正常登录
-        if err == 183:    # ERROR_ALREADY_EXISTS：已有检测在跑
+        if err in (183, 5):  # 已存在（或高权限进程持有）→ 已有检测在跑
             try:
                 k32.CloseHandle(h)
             except Exception:
@@ -4232,7 +4284,18 @@ def main():
         run_config_gui()
         return
 
-    # 静默检测互斥：联网事件 / 睡眠唤醒 / 双击可能同时触发，避免多个实例并发重复登录、重复开关 WiFi
+    # 静默检测互斥：联网事件 / 断网事件 / 睡眠唤醒 / 双击可能同时触发，避免多个实例并发重复登录、重复开关 WiFi
+    if headless and not _is_admin():
+        # 普通权限进程无法开关 WiFi 无线电：若已有最高权限计划任务，转交给它执行并立即退出，绝不抢锁空跑
+        try:
+            if autostart_enabled() and autostart_is_high():
+                r = _run_hidden(["schtasks", "/run", "/tn", _AUTOSTART_TASK], timeout=10)
+                if r.returncode == 0:
+                    log("非管理员后台调用，已转交最高权限计划任务执行检测")
+                    return
+        except Exception:
+            pass
+
     if headless and not _acquire_headless_mutex():
         return
 
