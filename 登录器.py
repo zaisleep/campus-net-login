@@ -723,6 +723,7 @@ def download_update(url: str, dest: str, progress=None, timeout: float = 15.0, c
                         got = 0
                         total = int(r.headers.get("Content-Length") or 0)
                         mode = "wb"
+                    reader = getattr(r, "read1", None) or r.read
                     with open(part, mode) as f:
                         while True:
                             if cancel is not None and cancel.is_set():
@@ -732,7 +733,7 @@ def download_update(url: str, dest: str, progress=None, timeout: float = 15.0, c
                                 break
                             if time.time() > overall_deadline:
                                 raise TimeoutError("下载超时")
-                            chunk = r.read(64 * 1024)
+                            chunk = reader(64 * 1024)
                             if not chunk:
                                 break
                             got += len(chunk)
@@ -752,7 +753,13 @@ def download_update(url: str, dest: str, progress=None, timeout: float = 15.0, c
                 head = f.read(2)
             real = os.path.getsize(part)
             if head != b"MZ" or real < 100 * 1024 or (total > 0 and real != total):
-                raise ValueError("不是有效的程序文件或大小不完整")
+                # 校验不通过不直接整体放弃：换镜像再试。非 MZ 垃圾内容先删掉避免下轮接在错误页后面续传
+                if head != b"MZ":
+                    try:
+                        os.remove(part)
+                    except OSError:
+                        pass
+                continue
             os.replace(part, dest)
             return True
         raise TimeoutError("多次尝试仍未下载完成")
@@ -1299,9 +1306,10 @@ def ensure_online(wait_mutex: float = 45.0) -> str:
 
 
 def _try_exit(kind: str, ip: str, ifidx: int, attempts: int = 2,
-              allow_wifi_reset: bool = False, ssid: str = ""):
+              allow_wifi_reset: bool = False, ssid: str = "", tried=None):
     """在指定网卡 (ip, ifidx) 上完成「就绪确认 → 在线检查 → 登录 → 本机外网真通确认」。
     返回 (status, message)：status ∈ ('ok', 'fail', 'link_down')。
+    tried 传入 set 时记录本次实际发起过登录的 (kind, ip)，供终检去重避免反复轰炸认证服务器。
     若 allow_wifi_reset 且认证显示成功但本机外网始终不通，自动关开一次 WiFi 无线电开关再试（模拟手动开关 WiFi 自愈）。"""
     if not _wait_portal_ready(ip, ifidx, 14.0 if kind == "无线" else 3.0):
         log("%s %s 尚未连通认证服务器%s" % (kind, ip, "（链路已断开）" if not _ip_still_present(ip) else "（到认证页路径未就绪）"))
@@ -1315,17 +1323,19 @@ def _try_exit(kind: str, ip: str, ifidx: int, attempts: int = 2,
             msg = "已在线，无需登录（%s %s）" % (kind, ip)
             log(msg)
             return "ok", msg
+        if tried is not None:
+            tried.add((kind, ip))
         if login(source_ip=ip, ifindex=ifidx):
-            # 认证通过后必须严格经本机网卡确认外网放行（8 秒内每 0.8 秒探一次）
+            # 认证通过后立即先探一次（通了零等待），之后每 0.5 秒经本机网卡确认一次外网放行（8 秒上限）
             deadline = time.time() + 8.0
             while True:
-                time.sleep(0.8)
                 if is_online(source_ip=ip, ifindex=ifidx):
                     msg = "登录成功，外网已连通（%s %s）" % (kind, ip)
                     log(msg)
                     return "ok", msg
                 if time.time() >= deadline:
                     break
+                time.sleep(0.5)
             log("认证已受理，但本机经%s %s 外网仍不通（第 %d/%d 次）" % (kind, ip, attempt + 1, attempts))
         else:
             err = (_LAST_LOGIN_ERR or "")
@@ -1344,7 +1354,7 @@ def _try_exit(kind: str, ip: str, ifidx: int, attempts: int = 2,
         wk, wip = _wait_wifi(ssid)
         if wk == "无线" and wip:
             return _try_exit("无线", wip, _ifindex_for_ip(wip), attempts=2,
-                             allow_wifi_reset=False, ssid=ssid)
+                             allow_wifi_reset=False, ssid=ssid, tried=tried)
     return "fail", ""
 
 
@@ -1374,16 +1384,18 @@ def _ensure_online_locked() -> str:
             _wifi_off()
         return msg
 
+    tried = set()  # 本轮已尝试过登录的 (kind, ip)，终检时避免对刚失败的链路重复轰炸认证服务器
+
     def _try_wifi_all() -> str:
         wip, widx = _find_kind_ip("无线")
         if wip:
-            st, msg = _try_exit("无线", wip, widx, attempts=2, allow_wifi_reset=True, ssid=ssid)
+            st, msg = _try_exit("无线", wip, widx, attempts=2, allow_wifi_reset=True, ssid=ssid, tried=tried)
             return msg if st == "ok" else ""
         log("未检测到可用无线连接，开启 WiFi 并连接 %s" % ssid)
         wk, wip = _wait_wifi(ssid)
         if wk == "无线" and wip:
             st, msg = _try_exit("无线", wip, _ifindex_for_ip(wip), attempts=3,
-                                allow_wifi_reset=True, ssid=ssid)
+                                allow_wifi_reset=True, ssid=ssid, tried=tried)
             if st == "ok":
                 return msg
         return ""
@@ -1393,7 +1405,7 @@ def _ensure_online_locked() -> str:
             wip, widx = wired_now
             # 先确认有线 IP 连续 2 秒稳定未闪断，再尝试有线登录；失败立即回退 WiFi（期间 WiFi 保持开启）
             if _link_stable("有线", wip, 2.0):
-                st, msg = _try_exit("有线", wip, widx, attempts=2, allow_wifi_reset=False, ssid=ssid)
+                st, msg = _try_exit("有线", wip, widx, attempts=2, allow_wifi_reset=False, ssid=ssid, tried=tried)
                 if st == "ok":
                     return _close_wifi_if_confirmed(msg)
             log("有线链路抖动或暂不可达，启用无线兜底（不关闭 WiFi）")
@@ -1408,11 +1420,12 @@ def _ensure_online_locked() -> str:
             return wmsg
         for k, lip, lidx in _link_entries():
             if k == "有线":
-                st, msg = _try_exit("有线", lip, lidx, attempts=2)
+                st, msg = _try_exit("有线", lip, lidx, attempts=2, tried=tried)
                 if st == "ok":
                     return msg
 
-    # 放弃前两端终检：遍历有线、无线当前所有有效 IP，先查是否已在线，再按优先级各做一次短登录尝试；两端都不行才放弃
+    # 放弃前两端终检：先对所有出口快速查一次是否已在线（另一端忙活期间链路可能已恢复）；
+    # 再只对本环节尚未尝试过登录的新出口补一次短尝试，两端都不行才放弃（不对刚失败的 IP 反复重登）。
     entries = _link_entries()
     for k, lip, lidx in entries:
         if is_online(source_ip=lip, ifindex=lidx):
@@ -1423,9 +1436,9 @@ def _ensure_online_locked() -> str:
             return msg
     for want_kind in (("无线", "有线") if prefer_wifi else ("有线", "无线")):
         for k, lip, lidx in entries:
-            if k != want_kind:
+            if k != want_kind or (k, lip) in tried:
                 continue
-            st, msg = _try_exit(k, lip, lidx, attempts=1, allow_wifi_reset=False, ssid=ssid)
+            st, msg = _try_exit(k, lip, lidx, attempts=1, allow_wifi_reset=False, ssid=ssid, tried=tried)
             if st == "ok":
                 if k == "有线":
                     return _close_wifi_if_confirmed(msg)
@@ -2720,7 +2733,35 @@ def _write_task_stamp(info: dict) -> None:
             "high": bool(info.get("is_high") and info.get("has_wake") and info.get("has_disconnect")),
             "ts": time.time(),
         }
-        tmp = _task_stamp_path() + ".tmp"
+        old_uac = 0.0
+        try:
+            old = _read_task_stamp()
+            if old:
+                old_uac = float(old.get("uac_ts") or 0.0)
+        except Exception:
+            pass
+        d["uac_ts"] = old_uac
+        tmp = "%s.%d.tmp" % (_task_stamp_path(), os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+        os.replace(tmp, _task_stamp_path())
+    except Exception:
+        pass
+
+
+def _record_uac_attempt() -> None:
+    """记录一次交互式 UAC 升级提示时间（用户点「否」后 24 小时内不再自动反复弹，避免打扰）。"""
+    try:
+        os.makedirs(_DATA_DIR, exist_ok=True)
+        d = {
+            "v": APP_VERSION,
+            "cur_exe": _norm_path(sys.executable if getattr(sys, "frozen", False) else "SRC"),
+            "task_exe": _expected_task_target(),
+            "high": False,
+            "ts": time.time(),
+            "uac_ts": time.time(),
+        }
+        tmp = "%s.%d.tmp" % (_task_stamp_path(), os.getpid())
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(d, f)
         os.replace(tmp, _task_stamp_path())
@@ -2902,6 +2943,8 @@ def _ensure_autostart_interactive():
         stamp = _read_task_stamp()
         if stamp is not None and stamp.get("high"):
             return
+        if stamp is not None and (time.time() - float(stamp.get("uac_ts") or 0.0) < 86400):
+            return  # 24 小时内已提示过一次 UAC（用户可能点了否），冷却期内不查不弹
         _cleanup_legacy_tasks()
         info = _parse_task_xml(_task_xml())
         if info["exists"] and not _task_needs_update(info):
@@ -2910,8 +2953,11 @@ def _ensure_autostart_interactive():
         if _is_admin():
             autostart_set(True)
         else:
-            # 非管理员需要提权升级：弹一次 UAC，子进程 --register-task 注册成功后写入标记
-            _elevate_to_register()
+            # 非管理员需要提权升级：首次弹 UAC；若用户点过「否」，24 小时内不再每次开界面都弹
+            last_uac = float((stamp or {}).get("uac_ts") or 0.0)
+            if time.time() - last_uac >= 86400:
+                _record_uac_attempt()
+                _elevate_to_register()
     except Exception:
         pass
 
