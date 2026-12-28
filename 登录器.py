@@ -68,13 +68,15 @@ cfg = {"username": "", "domain": "@dxwx", "portal": PORTAL,
        "ac_id": "1", "type": "1", "client_type": "1",
        "check_url": CHECK_URL, "check_keyword": "",
        "prefer": "wired",           # 网络偏好：wired=有线优先（默认），wifi=无线优先
-       "wifi_ssid": "SWPU-EDU"}     # 既无有线又无无线时自动连接的校园网 WiFi
+       "wifi_ssid": "SWPU-EDU",     # 既无有线又无无线时自动连接的校园网 WiFi
+       "verbose_log": False}        # 详细诊断日志开关（高级设置里手动开启，默认关闭只记精简日志）
 
 
 _LOG_LOCK = threading.Lock()  # 后台状态线程 / 连接线程 / headless 主线程会并发写日志，加锁防止轮转与写入竞态
 _PROC_T0 = time.time()        # 本模块开始执行的时刻（用于计算启动耗时，兜底用）
 _RUN_T0 = 0.0                 # 本轮联网检测的起始时刻（ensure_online 里设置），耗时日志以此为基准
 _TRACE = threading.local()    # 线程局部标记：只有真正在跑联网检测的线程才输出探测明细，GUI 定时状态轮询不刷日志
+_VERBOSE = False              # 详细诊断日志总开关（由配置 verbose_log / 高级设置决定，默认关闭）
 
 
 def _dur(sec: float) -> str:
@@ -101,8 +103,17 @@ def log(msg: str):
         pass
 
 
+def vlog(msg: str):
+    """仅详细诊断模式输出的普通日志（不带耗时前缀），发布版默认不写。"""
+    if _VERBOSE:
+        log(msg)
+
+
 def tlog(msg: str):
-    """耗时详细日志：消息前加「[耗时 x]」，x = 距本轮检测开始（ensure_online）经过的时间。"""
+    """耗时详细日志：消息前加「[耗时 x]」，x = 距本轮检测开始（ensure_online）经过的时间。
+    只有开启详细诊断日志（高级设置里的开关）时才写入，平时完全静默。"""
+    if not _VERBOSE:
+        return
     try:
         base = _RUN_T0
         if base:
@@ -114,8 +125,8 @@ def tlog(msg: str):
 
 
 def dlog(msg: str):
-    """探测明细日志：仅在联网检测线程内输出（GUI 每 5 秒一次的状态探测不写日志，避免刷屏）。"""
-    if _trace_on():
+    """探测明细日志：仅在详细诊断日志开启且处于联网检测线程内时输出（GUI 每 5 秒一次的状态探测不写日志）。"""
+    if _VERBOSE and _trace_on():
         tlog(msg)
 
 
@@ -275,6 +286,12 @@ def load_config():
     cfg["wifi_ssid"] = str(cfg.get("wifi_ssid", "") or "SWPU-EDU").strip() or "SWPU-EDU"
     cfg["portal"] = cfg["portal"].rstrip("/") or PORTAL
     cfg["check_url"] = cfg["check_url"] or CHECK_URL
+    v = cfg.get("verbose_log", False)
+    if isinstance(v, str):
+        v = v.strip().lower() in ("1", "true", "yes", "on")
+    cfg["verbose_log"] = bool(v)
+    global _VERBOSE
+    _VERBOSE = cfg["verbose_log"]
 
 
 def save_config():
@@ -4176,6 +4193,18 @@ class _ConfigUI:
                                 fg=P["dim"], font=(FONT, 8), wraplength=400)
         self.lbl_opt.pack(anchor="w", pady=(4, 0))
 
+        # ---- 高级设置：详细诊断日志开关（排查连接问题时开启，默认关闭只记精简日志） ----
+        self.var_verbose = tk.BooleanVar(value=bool(cfg.get("verbose_log", False)))
+        self.chk_verbose = tk.Checkbutton(
+            self.adv_frame, text="详细诊断日志（排查连接问题时开启）",
+            variable=self.var_verbose, bg=P["bg"], activebackground=P["bg"],
+            fg=P["txt"], activeforeground=P["txt"], selectcolor=P["inp"],
+            highlightthickness=0, bd=0, font=(FONT, 9), cursor="hand2", anchor="w")
+        self.chk_verbose.pack(anchor="w", pady=(8, 0))
+        tk.Label(self.adv_frame, text="开启后日志会记录每一步耗时与每个探测点详情；日常使用保持关闭即可，只记精简日志。",
+                 bg=P["bg"], fg=P["dim"], font=(FONT, 8), wraplength=400,
+                 justify="left").pack(anchor="w", pady=(2, 0))
+
         # ---- 高级设置：卸载 ----
         self.btn_uninst = tk.Button(
             self.adv_frame, text="卸载本程序", relief="flat", bg=P["inp"],
@@ -4396,7 +4425,7 @@ class _ConfigUI:
             self.adv_frame.pack(fill="x")
             self.btn_adv.configure(text="收起高级设置 ▴")
             # 展开时保证窗口足够高；宽度保持用户当前设置
-            need_h = int(660 * self._scale * 0.75)
+            need_h = int(710 * self._scale * 0.75)
             if self.root.winfo_height() < need_h:
                 self._geom_abs(self.root.winfo_width(), need_h)
             self.root.minsize(int(480 * self._scale * 0.75), need_h)
@@ -4436,6 +4465,7 @@ class _ConfigUI:
         self.ent_portal.insert(0, cfg.get("portal", ""))
         self.ent_check.insert(0, cfg.get("check_url", ""))
         self.cmb_prefer.set("无线网络优先" if cfg.get("prefer") == "wifi" else "有线网络优先")
+        self.var_verbose.set(bool(cfg.get("verbose_log", False)))
         if sysopt_done():
             self.lbl_opt.configure(text="✓ 已执行过系统优化", fg=P["ok"])
 
@@ -4543,6 +4573,7 @@ class _ConfigUI:
             "client_type": cfg.get("client_type", "1") or "1",
             "check_url": self.ent_check.get().strip() or CHECK_URL,
             "prefer": "wifi" if self.cmb_prefer.get().strip() == "无线网络优先" else "wired",
+            "verbose_log": bool(self.var_verbose.get()),
         }
 
     def _silent_check_update(self):
@@ -4687,6 +4718,7 @@ class _ConfigUI:
             self._q.put(("update_failed", None))
 
     def _save(self) -> bool:
+        global _VERBOSE
         data = self._collect()
         if not data["username"] or not data["password"]:
             self.status_var.set("请填写账号和密码")
@@ -4694,6 +4726,7 @@ class _ConfigUI:
         for k, v in data.items():
             cfg[k] = v
         cfg["portal"] = cfg["portal"].rstrip("/") or PORTAL
+        _VERBOSE = bool(cfg.get("verbose_log", False))
         save_config()
         _save_secrets()
         self.status_var.set("已保存")
@@ -4780,10 +4813,10 @@ def main():
     args = sys.argv[1:]
     headless = "--headless" in args
     try:
-        log("程序启动：版本 v%s，模式=%s，参数=%s，管理员=%s，进程创建至今 %s（含解包/启动）"
-            % (APP_VERSION, "后台静默" if headless else "图形界面",
-               (" ".join(args) if args else "无"), "是" if _is_admin() else "否",
-               _dur(_process_age())))
+        vlog("程序启动：版本 v%s，模式=%s，参数=%s，管理员=%s，进程创建至今 %s（含解包/启动）"
+             % (APP_VERSION, "后台静默" if headless else "图形界面",
+                (" ".join(args) if args else "无"), "是" if _is_admin() else "否",
+                _dur(_process_age())))
     except Exception:
         pass
 
@@ -4834,13 +4867,15 @@ def main():
             if stamp is not None and stamp.get("high"):
                 r = _run_hidden(["schtasks", "/run", "/tn", _AUTOSTART_TASK], timeout=10)
                 if r.returncode == 0:
-                    log("非管理员后台调用，已转交最高权限计划任务执行检测（进程创建至今 %s）" % _dur(_process_age()))
+                    log("非管理员后台调用，已转交最高权限计划任务执行检测")
+                    vlog("后台转交计划任务耗时：进程创建至今 %s" % _dur(_process_age()))
                     return
                 _clear_task_stamp()  # 标记失效（任务被外部删了）：清理后下次重新核验
             elif stamp is None and autostart_is_high():
                 r = _run_hidden(["schtasks", "/run", "/tn", _AUTOSTART_TASK], timeout=10)
                 if r.returncode == 0:
-                    log("非管理员后台调用，已转交最高权限计划任务执行检测（进程创建至今 %s）" % _dur(_process_age()))
+                    log("非管理员后台调用，已转交最高权限计划任务执行检测")
+                    vlog("后台转交计划任务耗时：进程创建至今 %s" % _dur(_process_age()))
                     return
         except Exception:
             pass
