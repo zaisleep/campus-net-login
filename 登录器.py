@@ -4201,9 +4201,6 @@ class _ConfigUI:
             fg=P["txt"], activeforeground=P["txt"], selectcolor=P["inp"],
             highlightthickness=0, bd=0, font=(FONT, 9), cursor="hand2", anchor="w")
         self.chk_verbose.pack(anchor="w", pady=(8, 0))
-        tk.Label(self.adv_frame, text="开启后日志会记录每一步耗时与每个探测点详情；日常使用保持关闭即可，只记精简日志。",
-                 bg=P["bg"], fg=P["dim"], font=(FONT, 8), wraplength=400,
-                 justify="left").pack(anchor="w", pady=(2, 0))
 
         # ---- 高级设置：卸载 ----
         self.btn_uninst = tk.Button(
@@ -4425,7 +4422,7 @@ class _ConfigUI:
             self.adv_frame.pack(fill="x")
             self.btn_adv.configure(text="收起高级设置 ▴")
             # 展开时保证窗口足够高；宽度保持用户当前设置
-            need_h = int(710 * self._scale * 0.75)
+            need_h = int(690 * self._scale * 0.75)
             if self.root.winfo_height() < need_h:
                 self._geom_abs(self.root.winfo_width(), need_h)
             self.root.minsize(int(480 * self._scale * 0.75), need_h)
