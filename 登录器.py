@@ -4190,11 +4190,11 @@ class _ConfigUI:
             font=(FONT, 9), cursor="hand2", command=self._run_opt, borderwidth=0, pady=6)
         self.btn_opt.grid(row=1, column=1, sticky="ew", padx=(6, 0))
         self.lbl_opt = tk.Label(self.adv_frame, text="", bg=P["bg"],
-                                fg=P["dim"], font=(FONT, 8), wraplength=400)
+                                fg=P["muted"], font=(FONT, 8), wraplength=400)
         self.lbl_opt.pack(anchor="w", pady=(4, 0))
 
-        # ---- 高级设置：详细诊断日志开关（排查连接问题时开启，默认关闭只记精简日志） ----
-        # 与「✓ 已执行过系统优化」保持同款字体与勾选样式：开启显示 ✓ 详细诊断日志，点击文字切换
+        # ---- 高级设置：详细诊断日志开关 ----
+        # 与上方系统优化提醒同字号、同色，开启时以「✓」+ 亮色区分状态
         self.var_verbose = tk.BooleanVar(value=bool(cfg.get("verbose_log", False)))
         self.lbl_verbose = tk.Label(self.adv_frame, text="", bg=P["bg"],
                                     font=(FONT, 8), cursor="hand2")
@@ -4465,13 +4465,13 @@ class _ConfigUI:
         self.var_verbose.set(bool(cfg.get("verbose_log", False)))
         self._refresh_verbose_label()
         if sysopt_done():
-            self.lbl_opt.configure(text="✓ 已执行过系统优化", fg=P["ok"])
+            self.lbl_opt.configure(text="已执行过系统优化", fg=P["muted"])
 
     def _refresh_verbose_label(self):
-        """刷新详细诊断日志开关的显示：开启时与「✓ 已执行过系统优化」同款勾选样式，关闭时不显示勾。"""
+        """刷新详细诊断日志开关：与上方系统优化提醒同字号；开启显示「✓」+ 亮色，关闭显示普通灰字。"""
         on = bool(self.var_verbose.get())
         self.lbl_verbose.configure(text=("✓ 详细诊断日志" if on else "详细诊断日志"),
-                                   fg=(P["ok"] if on else P["txt"]))
+                                   fg=(P["txt"] if on else P["muted"]))
 
     def _toggle_verbose(self, _evt=None):
         self.var_verbose.set(not bool(self.var_verbose.get()))
@@ -4486,7 +4486,7 @@ class _ConfigUI:
             self.root.update_idletasks()
             if request_sysopt():
                 self.lbl_opt.configure(
-                    text="已发出优化请求，授权后自动执行。完成结果写入日志。", fg=P["ok"])
+                    text="已发出优化请求，授权后自动执行。完成结果写入日志。", fg=P["muted"])
             else:
                 self.lbl_opt.configure(text="请求失败，请右键 exe 以管理员身份运行后再点此按钮", fg=P["err"])
         finally:
