@@ -4194,13 +4194,13 @@ class _ConfigUI:
         self.lbl_opt.pack(anchor="w", pady=(4, 0))
 
         # ---- 高级设置：详细诊断日志开关（排查连接问题时开启，默认关闭只记精简日志） ----
+        # 与「✓ 已执行过系统优化」保持同款字体与勾选样式：开启显示 ✓ 详细诊断日志，点击文字切换
         self.var_verbose = tk.BooleanVar(value=bool(cfg.get("verbose_log", False)))
-        self.chk_verbose = tk.Checkbutton(
-            self.adv_frame, text="详细诊断日志",
-            variable=self.var_verbose, bg=P["bg"], activebackground=P["bg"],
-            fg=P["txt"], activeforeground=P["txt"], selectcolor=P["inp"],
-            highlightthickness=0, bd=0, font=(FONT, 9), cursor="hand2", anchor="w")
-        self.chk_verbose.pack(anchor="w", pady=(8, 0))
+        self.lbl_verbose = tk.Label(self.adv_frame, text="", bg=P["bg"],
+                                    font=(FONT, 8), cursor="hand2")
+        self.lbl_verbose.pack(anchor="w", pady=(8, 0))
+        self.lbl_verbose.bind("<Button-1>", self._toggle_verbose)
+        self._refresh_verbose_label()
 
         # ---- 高级设置：卸载 ----
         self.btn_uninst = tk.Button(
@@ -4463,8 +4463,19 @@ class _ConfigUI:
         self.ent_check.insert(0, cfg.get("check_url", ""))
         self.cmb_prefer.set("无线网络优先" if cfg.get("prefer") == "wifi" else "有线网络优先")
         self.var_verbose.set(bool(cfg.get("verbose_log", False)))
+        self._refresh_verbose_label()
         if sysopt_done():
             self.lbl_opt.configure(text="✓ 已执行过系统优化", fg=P["ok"])
+
+    def _refresh_verbose_label(self):
+        """刷新详细诊断日志开关的显示：开启时与「✓ 已执行过系统优化」同款勾选样式，关闭时不显示勾。"""
+        on = bool(self.var_verbose.get())
+        self.lbl_verbose.configure(text=("✓ 详细诊断日志" if on else "详细诊断日志"),
+                                   fg=(P["ok"] if on else P["txt"]))
+
+    def _toggle_verbose(self, _evt=None):
+        self.var_verbose.set(not bool(self.var_verbose.get()))
+        self._refresh_verbose_label()
 
     def _run_opt(self):
         if getattr(self, "_opting", False):
