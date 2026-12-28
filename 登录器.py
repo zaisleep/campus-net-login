@@ -4196,7 +4196,7 @@ class _ConfigUI:
         # ---- 高级设置：详细诊断日志开关（排查连接问题时开启，默认关闭只记精简日志） ----
         self.var_verbose = tk.BooleanVar(value=bool(cfg.get("verbose_log", False)))
         self.chk_verbose = tk.Checkbutton(
-            self.adv_frame, text="详细诊断日志（排查连接问题时开启）",
+            self.adv_frame, text="详细诊断日志",
             variable=self.var_verbose, bg=P["bg"], activebackground=P["bg"],
             fg=P["txt"], activeforeground=P["txt"], selectcolor=P["inp"],
             highlightthickness=0, bd=0, font=(FONT, 9), cursor="hand2", anchor="w")
