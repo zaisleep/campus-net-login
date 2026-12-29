@@ -1651,7 +1651,7 @@ def _online_stamp_write(ip: str) -> None:
 
 def _try_exit(kind: str, ip: str, ifidx: int, attempts: int = 2,
               allow_wifi_reset: bool = False, ssid: str = "", tried=None,
-              force: bool = False):
+              force: bool = False, skip_stamp: bool = False):
     """在指定网卡 (ip, ifidx) 上完成「就绪确认 → 在线检查 → 登录 → 本机外网真通确认」。
     返回 (status, message)：status ∈ ('ok', 'fail', 'link_down')。
     tried 传入 set 时记录本次实际发起过登录的 (kind, ip)，供终检去重避免反复轰炸认证服务器。
@@ -1677,7 +1677,7 @@ def _try_exit(kind: str, ip: str, ifidx: int, attempts: int = 2,
         # 场景 2（手动强制测试 force=True）：保留一次快速实测，避免把旧会话当成真实连通；
         # 场景 3（开机/唤醒首次、新连上的链路或新 IP、凭证过期）：直接提交认证——
         #   若已在线，服务器 0.2s 返回 ip_already_online_error 同样算成功；未在线则直接登录，省去预探。
-        if attempt == 0 and not force and _online_stamp_hit(ip):
+        if attempt == 0 and not force and not skip_stamp and _online_stamp_hit(ip):
             msg = "已在线，无需登录（%s %s）" % (kind, ip)
             log(msg)
             tlog("%s %s：45 秒内已实测外网连通且地址未变，跳过预探测与重复登录直接返回" % (kind, ip))
@@ -1750,7 +1750,7 @@ def _try_exit(kind: str, ip: str, ifidx: int, attempts: int = 2,
         if wk == "无线" and wip:
             tlog("WiFi 重置后拿到无线地址 %s，开始新一轮登录尝试" % wip)
             return _try_exit("无线", wip, _ifindex_for_ip(wip), attempts=2,
-                             allow_wifi_reset=False, ssid=ssid, tried=tried, force=force)
+                             allow_wifi_reset=False, ssid=ssid, tried=tried, force=force, skip_stamp=True)
         tlog("WiFi 重置后未拿到可用无线地址，放弃重置重试")
     elif allow_wifi_reset and auth_rejected:
         tlog("账号密码被认证服务器拒绝（%s），跳过 WiFi 重置自愈" % (_LAST_LOGIN_ERR or "auth_rejected"))
@@ -1773,7 +1773,8 @@ def _ensure_online_locked(force: bool = False) -> str:
          % (("%s（ifIndex=%s）" % (wired_now[0], wired_now[1])) if wired_now else "无",
             "WiFi 优先" if prefer_wifi else "有线优先"))
 
-    # 有线优先且有线已在线：最快路径确认后直接关 WiFi（45 秒实测凭证内免探测；否则单次快速探测，超时/失败立即去认证）
+    # 有线优先且有线已在线：45 秒实测凭证内免探测直接关 WiFi；未命中凭证则不再做登录前在线预探测——
+    # 开机/插线时链路大概率尚未认证，未认证校园网会阻断公网 DNS，预探测只会白等 1.5 秒+，直接进下方有线认证流程
     if not prefer_wifi and wired_now:
         wip, widx = wired_now
         if not force and _online_stamp_hit(wip):
@@ -1782,16 +1783,7 @@ def _ensure_online_locked(force: bool = False) -> str:
             log("已连有线（%s），关闭 WiFi" % wip)
             _wifi_off()
             return "已在线，无需登录（有线 %s）" % wip
-        tlog("阶段 2：检测到有线 %s，快速检查有线是否已在线（带 DNS 硬超时与未认证短路）" % wip)
-        p0 = time.time()
-        if is_online(source_ip=wip, ifindex=widx):
-            _online_stamp_write(wip)
-            log("已在线，无需登录（有线 %s）" % wip)
-            tlog("阶段 2：有线已在线，无需登录（在线检查耗时 %s），进入收尾关闭 WiFi" % _dur(time.time() - p0))
-            log("已连有线（%s），关闭 WiFi" % wip)
-            _wifi_off()
-            return "已在线，无需登录（有线 %s）" % wip
-        tlog("阶段 2：有线 %s 当前未在线（在线检查耗时 %s），需要通过认证登录" % (wip, _dur(time.time() - p0)))
+        tlog("阶段 2：有线 %s 未命中在线凭证，跳过登录前在线预探测，转入有线认证流程" % wip)
     elif not prefer_wifi:
         tlog("阶段 1：未检测到有线出口（未插网线或网线已断开），跳过有线快速通道")
 
