@@ -464,7 +464,7 @@ _BIND_IP = ""
 _BIND_IFIDX = 0
 _LAST_LOGIN_ERR = ""
 _IP_UNICAST_IF = 31   # Windows IP_UNICAST_IF：在 connect() 之前固定出口网卡（需 htonl 网络字节序的 ifIndex）
-_LINK_DOWN_ERRNOS = {10050, 10051, 10065, 10053, 10054, 10060, 10061}
+_LINK_DOWN_ERRNOS = {10049, 10050, 10051, 10065, 10053, 10054, 10060, 10061}
 
 
 def _is_link_down(exc: Exception) -> bool:
@@ -472,15 +472,63 @@ def _is_link_down(exc: Exception) -> bool:
     return getattr(e, "errno", None) in _LINK_DOWN_ERRNOS
 
 
+class _DnsTimeoutError(TimeoutError):
+    """DNS 解析超过硬预算（Python socket 超时不约束 getaddrinfo，单独限时）。"""
+
+
+def _is_dns_err(exc: Exception) -> bool:
+    e = getattr(exc, "reason", exc)
+    if isinstance(e, (_DnsTimeoutError, socket.gaierror)):
+        return True
+    if getattr(e, "errno", None) in (11001, 11002, 11003, -2, -3):
+        return True
+    return "getaddrinfo" in str(e)
+
+
+def _dns_resolve_ipv4(host: str, port: int, dns_timeout: float = 1.5):
+    """带硬超时的 IPv4 解析：未认证时 DNS 服务器不响应，原生 getaddrinfo 会阻塞约 12 秒，
+    导致登录前空等 24 秒以上、错过最佳认证窗口。IP 字面量直接返回，不经线程解析。"""
+    try:
+        socket.inet_pton(socket.AF_INET, host)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", (host, port))]
+    except OSError:
+        pass
+    import queue
+    q = queue.Queue(maxsize=1)
+
+    def _worker():
+        try:
+            q.put(socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM))
+        except Exception as e:
+            q.put(e)
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    try:
+        r = q.get(timeout=max(0.2, dns_timeout))
+    except queue.Empty:
+        raise _DnsTimeoutError("DNS 解析超时（超过 %.1fs 预算）" % dns_timeout)
+    if isinstance(r, Exception):
+        raise r
+    return r
+
+
 def _open_bound_socket(host: str, port: int, timeout: float, source_ip: str = "", ifindex: int = 0):
-    """在 connect 之前设置 IP_UNICAST_IF + bind 源 IP，确保流量只走指定网卡，绝不改走系统默认路由。"""
+    """在 connect 之前设置 IP_UNICAST_IF + bind 源 IP，确保流量只走指定网卡，绝不改走系统默认路由。
+    整个解析+连接过程严格受 timeout 总预算约束（DNS 最多占用 min(timeout, 1.5s)）。"""
+    budget = max(0.2, float(timeout))
+    deadline = time.time() + budget
     last = None
-    infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    infos = _dns_resolve_ipv4(host, port, min(budget, 1.5))
     for af, st, proto, _canon, sa in infos:
+        remain = deadline - time.time()
+        if remain <= 0.05:
+            last = socket.timeout("连接总预算耗尽")
+            break
         s = None
         try:
             s = socket.socket(af, st, proto)
-            s.settimeout(timeout)
+            s.settimeout(min(timeout, remain))
             if ifindex:
                 try:
                     s.setsockopt(socket.IPPROTO_IP, _IP_UNICAST_IF, struct.pack("!I", int(ifindex)))
@@ -651,6 +699,8 @@ def _probe_detail(url: str, timeout: float, sip: str, idx: int, builtin: str = "
     try:
         status, final_url, raw = _http_fetch(url, timeout, sip, idx)
     except Exception as e:
+        if _is_dns_err(e):
+            return False, "DNS解析失败:%s（%s）" % (str(e)[:36] or type(e).__name__, _dur(time.time() - t0))
         return False, "请求异常:%s（%s）" % (str(e)[:50] or type(e).__name__, _dur(time.time() - t0))
     dt = _dur(time.time() - t0)
     if status not in (200, 204):
@@ -715,6 +765,11 @@ def is_online(source_ip=None, ifindex: int = 0) -> bool:
         dlog("外网探测 %d → %s：%s" % (idx_p, "通过（判定在线）" if ok else "未通过", why))
         if ok:
             return True
+        if why.startswith("DNS解析失败"):
+            # 未认证校园网常直接阻断公网 DNS：域名解析失败说明当前未上网，
+            # 立即进入认证，不再串行空等其余域名（每个域名解析都可能卡十几秒）
+            dlog("首个探测域名解析即失败，判定未认证状态，跳过后续域名探测直接进入认证")
+            return False
     dlog("外网探测全部未通过：判定当前为未在线（共 %d 个探测点，合计 %s）" % (idx_p, _dur(time.time() - t_all)))
     return False
 
@@ -924,76 +979,94 @@ def login(source_ip=None, ifindex: int = 0) -> bool:
     global _LAST_LOGIN_ERR
     _LAST_LOGIN_ERR = ""
     t_start = time.time()
-    # sign_error 多为并发登录 / challenge 被顶掉导致的瞬时失败：换新 challenge 重试一次，不把中间失败写进日志
+    # sign_error / 会话 IP 差异多为并发登录、challenge 被顶掉或网关侧地址转换导致的瞬时失败：
+    # 换新 challenge 最多重试 3 轮，不再一击即退；不把中间重试写进精简日志
     sip, idx = _resolve_bind(source_ip, ifindex)
-    tlog("登录认证开始：出口=%s（ifIndex=%s），最多 2 次尝试" % (sip or "默认", idx or "自动"))
-    for attempt in range(2):
+    tlog("登录认证开始：出口=%s（ifIndex=%s），最多 3 轮尝试" % (sip or "默认", idx or "自动"))
+    last_err = "login_failed"
+    for attempt in range(3):
         try:
             p0 = time.time()
             tlog("登录环节 1/3：请求挑战码 get_challenge 开始")
             ch = get_challenge(source_ip=sip, ifindex=idx)
             tlog("登录环节 1/3：获取挑战码完成（%s）" % _dur(time.time() - p0))
             token = ch["challenge"]
-            ip = ch.get("client_ip") or ch.get("online_ip") or ""
-            if not ip or not token:
+            ch_ip = ch.get("client_ip") or ch.get("online_ip") or ""
+            if not ch_ip or not token:
+                _LAST_LOGIN_ERR = "no_token"
                 tlog("登录中止：挑战码响应缺少 token 或 client_ip，无法继续")
                 return False
-            if sip and ip and ip != sip:
-                # challenge 返回的客户端 IP 与当前绑定网卡 IP 不一致：说明出口串到了别的网卡，拒绝误登
-                log("出口 IP 校验不一致（网卡 %s，认证返回 %s），本次不提交登录" % (sip, ip))
-                tlog("登录中止：出口 IP 校验不一致，未提交登录（已用时 %s）" % _dur(time.time() - t_start))
-                return False
+            if sip and ch_ip and ch_ip != sip:
+                # 网关侧地址转换（如返回 10.99.99.99）时服务器按 client_ip 记录会话，不能因此拒绝登录；
+                # 与官方网页一致优先用服务器返回的 IP 提交，失败再换本机网卡 IP 提交
+                cands = [ch_ip, sip]
+                log("认证返回 IP（%s）与网卡 IP（%s）不一致，依次尝试提交" % (ch_ip, sip))
+                tlog("出口 IP 存在差异（服务器视角 %s，本机网卡 %s），依次尝试提交（已用时 %s）"
+                     % (ch_ip, sip, _dur(time.time() - t_start)))
+            else:
+                cands = [ch_ip]
             username_full = full_username()
             acid = str(cfg.get("ac_id", "1"))
             hmd5 = hmac.new(token.encode("utf-8"), cfg["password"].encode("utf-8"), hashlib.md5).hexdigest()
-            info = build_info(username_full, cfg["password"], ip, acid, token)
-            s = token + username_full + token + hmd5 + token + str(cfg.get("type", "1")) + token + ip \
-                + token + "200" + token + str(cfg.get("client_type", "1")) + token + info
-            chksum = hashlib.sha1(s.encode("utf-8")).hexdigest()
-            params = {
-                "action": "login", "username": username_full, "password": "{MD5}" + hmd5,
-                "os": "Windows 10", "name": "Windows", "nas_ip": "", "double_stack": "0",
-                "chksum": chksum, "info": info, "ac_id": acid, "ip": ip,
-                "n": "200", "type": str(cfg.get("type", "1")),
-                "client_type": str(cfg.get("client_type", "1")),
-                "captchaId": "", "captchaVal": "", "mac": "", "callback": "jQuery",
-            }
-            url = portal_base() + "/cgi-bin/srun_portal?" + urllib.parse.urlencode(params)
-            tlog("登录环节 2/3：计算 XXTEA/校验和完成（用户名=%s，绑定 IP=%s，ac_id=%s），提交认证请求（超时 8s）"
-                 % (username_full, ip, acid))
-            p0 = time.time()
-            res = parse_jsonp(http_get(url, 8, source_ip=sip, ifindex=idx))
-            dt_sub = _dur(time.time() - p0)
-            if res.get("error") == "ok" or res.get("suc_msg") == "ip_already_online_error":
-                if res.get("suc_msg") == "ip_already_online_error":
-                    log("已在线，无需重复登录（IP: %s）" % ip)
-                else:
-                    log("登录成功（%s）" % res.get("suc_msg", "login_ok"))
-                tlog("登录环节 3/3：认证服务器返回 %s（请求耗时 %s，login 总耗时 %s）"
-                     % (res.get("suc_msg") or res.get("error") or "ok", dt_sub, _dur(time.time() - t_start)))
-                return True
-            err = res.get("error")
-            if err == "sign_error" and attempt == 0:
-                tlog("登录环节 3/3：认证返回 sign_error（请求耗时 %s，多为并发登录/挑战码被顶掉），0.5s 后换新挑战码重试一次"
-                     % dt_sub)
-                time.sleep(0.5)
+            for ip in cands:
+                info = build_info(username_full, cfg["password"], ip, acid, token)
+                s = token + username_full + token + hmd5 + token + str(cfg.get("type", "1")) + token + ip \
+                    + token + "200" + token + str(cfg.get("client_type", "1")) + token + info
+                chksum = hashlib.sha1(s.encode("utf-8")).hexdigest()
+                params = {
+                    "action": "login", "username": username_full, "password": "{MD5}" + hmd5,
+                    "os": "Windows 10", "name": "Windows", "nas_ip": "", "double_stack": "0",
+                    "chksum": chksum, "info": info, "ac_id": acid, "ip": ip,
+                    "n": "200", "type": str(cfg.get("type", "1")),
+                    "client_type": str(cfg.get("client_type", "1")),
+                    "captchaId": "", "captchaVal": "", "mac": "", "callback": "jQuery",
+                }
+                url = portal_base() + "/cgi-bin/srun_portal?" + urllib.parse.urlencode(params)
+                tlog("登录环节 2/3：提交认证请求（参数 IP=%s，绑定源 IP=%s，超时 8s）" % (ip, sip or "默认"))
+                p0 = time.time()
+                res = parse_jsonp(http_get(url, 8, source_ip=sip, ifindex=idx))
+                dt_sub = _dur(time.time() - p0)
+                if res.get("error") == "ok" or res.get("suc_msg") == "ip_already_online_error":
+                    if res.get("suc_msg") == "ip_already_online_error":
+                        log("已在线，无需重复登录（IP: %s）" % ip)
+                    else:
+                        log("登录成功（%s）" % res.get("suc_msg", "login_ok"))
+                    tlog("登录环节 3/3：认证服务器返回 %s（请求耗时 %s，login 总耗时 %s）"
+                         % (res.get("suc_msg") or res.get("error") or "ok", dt_sub, _dur(time.time() - t_start)))
+                    return True
+                err = res.get("error")
+                last_err = str(err or "login_failed")
+                tlog("登录环节 3/3：候选 IP %s 未通过（error=%s，请求耗时 %s）" % (ip, last_err, dt_sub))
+                if err in ("username_error", "password_error", "auth_fail", "user_not_exist"):
+                    _LAST_LOGIN_ERR = last_err
+                    log("登录失败：%s" % (res.get("error_msg") or err))
+                    return False
+                if err == "sign_error":
+                    # challenge 已被顶掉/作废：本 token 剩余候选不再重发，直接换新 challenge
+                    break
+            if attempt < 2:
+                time.sleep(0.4 * (attempt + 1))
                 continue
-            _LAST_LOGIN_ERR = str(err or "login_failed")
-            log("登录失败：%s" % (res.get("error_msg") or err))
-            tlog("登录认证结束：失败（error=%s，请求耗时 %s，总耗时 %s）"
-                 % (err or "login_failed", dt_sub, _dur(time.time() - t_start)))
-            return False
+            break
         except Exception as e:
             if _is_link_down(e):
                 _LAST_LOGIN_ERR = "link_down"
                 log("登录失败：本地链路不可达")
                 tlog("登录认证结束：本地链路不可达（%s，总耗时 %s）" % (e, _dur(time.time() - t_start)))
-            else:
-                _LAST_LOGIN_ERR = "exception"
-                log("登录失败：%s" % e)
-                tlog("登录认证结束：异常（%s，总耗时 %s）" % (e, _dur(time.time() - t_start)))
+                return False
+            last_err = str(e)[:60] or "exception"
+            tlog("登录认证第 %d/3 轮出现异常（%s），%s" % (attempt + 1, last_err,
+                 "0.6s 后换新挑战码重试" if attempt < 2 else "不再重试"))
+            if attempt < 2:
+                time.sleep(0.6)
+                continue
+            _LAST_LOGIN_ERR = "exception"
+            log("登录失败：%s" % e)
+            tlog("登录认证结束：异常（%s，总耗时 %s）" % (e, _dur(time.time() - t_start)))
             return False
-    tlog("登录认证结束：两次尝试均未成功（总耗时 %s）" % _dur(time.time() - t_start))
+    _LAST_LOGIN_ERR = last_err
+    log("登录失败：%s" % last_err)
+    tlog("登录认证结束：多轮尝试均未成功（error=%s，总耗时 %s）" % (last_err, _dur(time.time() - t_start)))
     return False
 
 
