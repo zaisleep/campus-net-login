@@ -463,6 +463,7 @@ def pick_link():
 _BIND_IP = ""
 _BIND_IFIDX = 0
 _LAST_LOGIN_ERR = ""
+_LAST_LOGIN_ALREADY_ONLINE = False
 _IP_UNICAST_IF = 31   # Windows IP_UNICAST_IF：在 connect() 之前固定出口网卡（需 htonl 网络字节序的 ifIndex）
 _LINK_DOWN_ERRNOS = {10049, 10050, 10051, 10065, 10053, 10054, 10060, 10061}
 
@@ -976,8 +977,17 @@ def stage_update(new_exe: str, target_exe: str, restart_args=("--config",)) -> b
 
 
 def login(source_ip=None, ifindex: int = 0) -> bool:
-    global _LAST_LOGIN_ERR
+    global _LAST_LOGIN_ERR, _LAST_LOGIN_ALREADY_ONLINE
     _LAST_LOGIN_ERR = ""
+    _LAST_LOGIN_ALREADY_ONLINE = False
+    # 密码惰性加载：内存无缓存时自动从 DPAPI 密码库读取；取不到属于配置问题，直接失败，不重试也不触发 WiFi 重置
+    pw = cfg.get("password") or _load_secrets()
+    if not pw:
+        _LAST_LOGIN_ERR = "password_error"
+        log("未读取到已保存的密码，请先打开登录器填写并保存密码")
+        tlog("登录终止：未取到密码（内存与 DPAPI 密码库均为空），按配置错误处理，不重试、不重置 WiFi")
+        return False
+    cfg["password"] = pw
     t_start = time.time()
     # sign_error / 会话 IP 差异多为并发登录、challenge 被顶掉或网关侧地址转换导致的瞬时失败：
     # 换新 challenge 最多重试 3 轮，不再一击即退；不把中间重试写进精简日志
@@ -1007,9 +1017,9 @@ def login(source_ip=None, ifindex: int = 0) -> bool:
                 cands = [ch_ip]
             username_full = full_username()
             acid = str(cfg.get("ac_id", "1"))
-            hmd5 = hmac.new(token.encode("utf-8"), cfg["password"].encode("utf-8"), hashlib.md5).hexdigest()
+            hmd5 = hmac.new(token.encode("utf-8"), pw.encode("utf-8"), hashlib.md5).hexdigest()
             for ip in cands:
-                info = build_info(username_full, cfg["password"], ip, acid, token)
+                info = build_info(username_full, pw, ip, acid, token)
                 s = token + username_full + token + hmd5 + token + str(cfg.get("type", "1")) + token + ip \
                     + token + "200" + token + str(cfg.get("client_type", "1")) + token + info
                 chksum = hashlib.sha1(s.encode("utf-8")).hexdigest()
@@ -1028,6 +1038,7 @@ def login(source_ip=None, ifindex: int = 0) -> bool:
                 dt_sub = _dur(time.time() - p0)
                 if res.get("error") == "ok" or res.get("suc_msg") == "ip_already_online_error":
                     if res.get("suc_msg") == "ip_already_online_error":
+                        _LAST_LOGIN_ALREADY_ONLINE = True
                         log("已在线，无需重复登录（IP: %s）" % ip)
                     else:
                         log("登录成功（%s）" % res.get("suc_msg", "login_ok"))
@@ -1581,9 +1592,10 @@ def _release_online_mutex() -> None:
         pass
 
 
-def ensure_online(wait_mutex: float = 45.0) -> str:
+def ensure_online(wait_mutex: float = 45.0, force: bool = False) -> str:
     """确保当前在线（同一时间只允许一个检测/登录流程，避免并发互踢），返回本次结果文案。
-    后台计划任务触发传 wait_mutex=0：已有检测在执行时直接跳过，不在有线抖动期间排队重复登录。"""
+    后台计划任务触发传 wait_mutex=0：已有检测在执行时直接跳过，不在有线抖动期间排队重复登录。
+    force=True（手动「保存并测试连接」）：忽略 45 秒在线凭证缓存，实测当前链路。"""
     global _RUN_T0
     t_lock = time.time()
     if not _acquire_online_mutex(wait_sec=wait_mutex):
@@ -1595,7 +1607,7 @@ def ensure_online(wait_mutex: float = 45.0) -> str:
     tlog("========== 本轮联网检测开始（获取互斥锁耗时 %s，等待预算 %s） =========="
          % (_dur(t_got - t_lock), _dur(wait_mutex)))
     try:
-        res = _ensure_online_locked()
+        res = _ensure_online_locked(force=force)
         tlog("========== 本轮联网检测结束：%s（总耗时 %s） ==========" % (res, _dur(time.time() - t_got)))
         return res
     except Exception as e:
@@ -1606,8 +1618,40 @@ def ensure_online(wait_mutex: float = 45.0) -> str:
         _release_online_mutex()
 
 
+_ONLINE_STAMP_TTL = 45.0  # 「同一 IP 刚实测确认外网连通」凭证有效期（秒）：仅用于合并开机/联网/唤醒几秒内连环重复触发
+
+
+def _online_stamp_path() -> str:
+    return os.path.join(_DATA_DIR, "online_stamp.json")
+
+
+def _online_stamp_hit(ip: str) -> bool:
+    """本地确凿凭证：45 秒内刚在同一 IP 实测外网 HTTP 通过，且该 IP 当前仍在本机可用链路上。"""
+    try:
+        with open(_online_stamp_path(), "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if d.get("ip") != ip:
+            return False
+        age = time.time() - float(d.get("ts", 0))
+        if not (0 <= age <= _ONLINE_STAMP_TTL):
+            return False
+        return _ip_still_present(ip)
+    except Exception:
+        return False
+
+
+def _online_stamp_write(ip: str) -> None:
+    """仅在经本网卡真实探测到外网连通后写入，绝不因「接口返回 login_ok」单独盖章。"""
+    try:
+        with open(_online_stamp_path(), "w", encoding="utf-8") as f:
+            json.dump({"ip": ip, "ts": time.time()}, f)
+    except OSError:
+        pass
+
+
 def _try_exit(kind: str, ip: str, ifidx: int, attempts: int = 2,
-              allow_wifi_reset: bool = False, ssid: str = "", tried=None):
+              allow_wifi_reset: bool = False, ssid: str = "", tried=None,
+              force: bool = False):
     """在指定网卡 (ip, ifidx) 上完成「就绪确认 → 在线检查 → 登录 → 本机外网真通确认」。
     返回 (status, message)：status ∈ ('ok', 'fail', 'link_down')。
     tried 传入 set 时记录本次实际发起过登录的 (kind, ip)，供终检去重避免反复轰炸认证服务器。
@@ -1628,16 +1672,32 @@ def _try_exit(kind: str, ip: str, ifidx: int, attempts: int = 2,
         if not _link_still_valid(kind, ip):
             tlog("%s %s：链路地址已消失，判定 link_down（已用时 %s）" % (kind, ip, _dur(time.time() - t0)))
             return "link_down", ""
-        p0 = time.time()
-        tlog("%s %s：检查本机当前是否已在线" % (kind, ip))
-        if is_online(source_ip=ip, ifindex=ifidx):
+        # 登录前不再盲目预探外网（未认证时 DNS 阻断会让预探白等数秒）：
+        # 场景 1（45 秒内刚实测确认同一 IP 外网通、且 IP 未变）：直接认定在线，零探测零重复登录；
+        # 场景 2（手动强制测试 force=True）：保留一次快速实测，避免把旧会话当成真实连通；
+        # 场景 3（开机/唤醒首次、新连上的链路或新 IP、凭证过期）：直接提交认证——
+        #   若已在线，服务器 0.2s 返回 ip_already_online_error 同样算成功；未在线则直接登录，省去预探。
+        if attempt == 0 and not force and _online_stamp_hit(ip):
             msg = "已在线，无需登录（%s %s）" % (kind, ip)
             log(msg)
-            tlog("%s %s：检查结果=已在线，无需登录（检查耗时 %s）" % (kind, ip, _dur(time.time() - p0)))
+            tlog("%s %s：45 秒内已实测外网连通且地址未变，跳过预探测与重复登录直接返回" % (kind, ip))
             return "ok", msg
-        tlog("%s %s：当前未在线（检查耗时 %s），开始执行登录认证" % (kind, ip, _dur(time.time() - p0)))
+        if force:
+            p0 = time.time()
+            tlog("%s %s：手动测试模式，先实测当前是否已在线" % (kind, ip))
+            if is_online(source_ip=ip, ifindex=ifidx):
+                _online_stamp_write(ip)
+                msg = "已在线，无需登录（%s %s）" % (kind, ip)
+                log(msg)
+                tlog("%s %s：检查结果=已在线，无需登录（检查耗时 %s）" % (kind, ip, _dur(time.time() - p0)))
+                return "ok", msg
+            tlog("%s %s：手动测试确认当前未在线，开始登录认证" % (kind, ip))
+        else:
+            tlog("%s %s：跳过登录前外网预探测，直接提交认证" % (kind, ip))
         if tried is not None:
             tried.add((kind, ip))
+        global _LAST_LOGIN_ALREADY_ONLINE
+        _LAST_LOGIN_ALREADY_ONLINE = False
         if login(source_ip=ip, ifindex=ifidx):
             # 认证通过后立即先探一次（通了零等待），之后每 0.5 秒经本机网卡确认一次外网放行（8 秒上限）
             tlog("%s %s：登录接口返回成功，开始确认本机外网放行（上限 8s，每 0.5s 探测一次）" % (kind, ip))
@@ -1649,7 +1709,9 @@ def _try_exit(kind: str, ip: str, ifidx: int, attempts: int = 2,
                 n_probe += 1
                 p0 = time.time()
                 if is_online(source_ip=ip, ifindex=ifidx):
-                    msg = "登录成功，外网已连通（%s %s）" % (kind, ip)
+                    _online_stamp_write(ip)
+                    msg = ("已在线，外网已连通（%s %s）" if _LAST_LOGIN_ALREADY_ONLINE
+                           else "登录成功，外网已连通（%s %s）") % (kind, ip)
                     log(msg)
                     tlog("%s %s：外网放行确认通过（第 %d 次确认，本次 %s，从登录成功起已等待 %s）"
                          % (kind, ip, n_probe, _dur(time.time() - p0), _dur(time.time() - t_ok)))
@@ -1688,7 +1750,7 @@ def _try_exit(kind: str, ip: str, ifidx: int, attempts: int = 2,
         if wk == "无线" and wip:
             tlog("WiFi 重置后拿到无线地址 %s，开始新一轮登录尝试" % wip)
             return _try_exit("无线", wip, _ifindex_for_ip(wip), attempts=2,
-                             allow_wifi_reset=False, ssid=ssid, tried=tried)
+                             allow_wifi_reset=False, ssid=ssid, tried=tried, force=force)
         tlog("WiFi 重置后未拿到可用无线地址，放弃重置重试")
     elif allow_wifi_reset and auth_rejected:
         tlog("账号密码被认证服务器拒绝（%s），跳过 WiFi 重置自愈" % (_LAST_LOGIN_ERR or "auth_rejected"))
@@ -1696,7 +1758,7 @@ def _try_exit(kind: str, ip: str, ifidx: int, attempts: int = 2,
     return "fail", ""
 
 
-def _ensure_online_locked() -> str:
+def _ensure_online_locked(force: bool = False) -> str:
     global _BIND_IP, _BIND_IFIDX
     t0 = time.time()
     # 清空全局绑定，所有探测/登录都显式传入当前出口 (ip, ifindex)，不与界面状态线程共享可变全局
@@ -1711,12 +1773,19 @@ def _ensure_online_locked() -> str:
          % (("%s（ifIndex=%s）" % (wired_now[0], wired_now[1])) if wired_now else "无",
             "WiFi 优先" if prefer_wifi else "有线优先"))
 
-    # 有线优先且有线已在线：最快路径（约 0.2s）确认后直接关 WiFi
+    # 有线优先且有线已在线：最快路径确认后直接关 WiFi（45 秒实测凭证内免探测；否则单次快速探测，超时/失败立即去认证）
     if not prefer_wifi and wired_now:
         wip, widx = wired_now
-        tlog("阶段 2：检测到有线 %s，快速检查有线是否已在线（外网探测，单点最长约 1.5~2.5s）" % wip)
+        if not force and _online_stamp_hit(wip):
+            log("已在线，无需登录（有线 %s）" % wip)
+            tlog("阶段 2：有线 %s 命中 45 秒在线实测凭证，跳过探测直接进入收尾关闭 WiFi" % wip)
+            log("已连有线（%s），关闭 WiFi" % wip)
+            _wifi_off()
+            return "已在线，无需登录（有线 %s）" % wip
+        tlog("阶段 2：检测到有线 %s，快速检查有线是否已在线（带 DNS 硬超时与未认证短路）" % wip)
         p0 = time.time()
         if is_online(source_ip=wip, ifindex=widx):
+            _online_stamp_write(wip)
             log("已在线，无需登录（有线 %s）" % wip)
             tlog("阶段 2：有线已在线，无需登录（在线检查耗时 %s），进入收尾关闭 WiFi" % _dur(time.time() - p0))
             log("已连有线（%s），关闭 WiFi" % wip)
@@ -1740,7 +1809,7 @@ def _ensure_online_locked() -> str:
         wip, widx = _find_kind_ip("无线")
         if wip:
             tlog("无线流程：检测到现有无线连接 %s（ifIndex=%s），直接尝试该无线出口" % (wip, widx))
-            st, msg = _try_exit("无线", wip, widx, attempts=2, allow_wifi_reset=True, ssid=ssid, tried=tried)
+            st, msg = _try_exit("无线", wip, widx, attempts=2, allow_wifi_reset=True, ssid=ssid, tried=tried, force=force)
             return msg if st == "ok" else ""
         log("未检测到可用无线连接，开启 WiFi 并连接 %s" % ssid)
         tlog("无线流程：当前无无线地址，准备开启 WiFi 开关并连接 %s" % ssid)
@@ -1748,7 +1817,7 @@ def _ensure_online_locked() -> str:
         if wk == "无线" and wip:
             tlog("无线流程：WiFi 已拿到地址 %s，开始在该无线出口上登录" % wip)
             st, msg = _try_exit("无线", wip, _ifindex_for_ip(wip), attempts=3,
-                                allow_wifi_reset=True, ssid=ssid, tried=tried)
+                                allow_wifi_reset=True, ssid=ssid, tried=tried, force=force)
             if st == "ok":
                 return msg
             tlog("无线流程：WiFi 出口登录未成功（status=%s）" % st)
@@ -1763,7 +1832,7 @@ def _ensure_online_locked() -> str:
             tlog("阶段 2：有线 %s 正在闪断排查：连续 2 秒检查地址保持不消失" % wip)
             if _link_stable("有线", wip, 2.0):
                 tlog("阶段 3：有线链路稳定通过，开始在有线 %s 上认证" % wip)
-                st, msg = _try_exit("有线", wip, widx, attempts=2, allow_wifi_reset=False, ssid=ssid, tried=tried)
+                st, msg = _try_exit("有线", wip, widx, attempts=2, allow_wifi_reset=False, ssid=ssid, tried=tried, force=force)
                 if st == "ok":
                     tlog("阶段 3：有线认证成功，准备收尾")
                     return _close_wifi_if_confirmed(msg)
@@ -1786,7 +1855,7 @@ def _ensure_online_locked() -> str:
         for k, lip, lidx in _link_entries():
             if k == "有线":
                 tlog("阶段 4：发现有线 %s，尝试有线登录" % lip)
-                st, msg = _try_exit("有线", lip, lidx, attempts=2, tried=tried)
+                st, msg = _try_exit("有线", lip, lidx, attempts=2, tried=tried, force=force)
                 if st == "ok":
                     return msg
 
@@ -1801,6 +1870,7 @@ def _ensure_online_locked() -> str:
     for k, lip, lidx in entries:
         p0 = time.time()
         if is_online(source_ip=lip, ifindex=lidx):
+            _online_stamp_write(lip)
             msg = "已在线，无需登录（%s %s）" % (k, lip)
             log(msg)
             tlog("阶段 5：终检发现在线出口 %s %s（检查耗时 %s）" % (k, lip, _dur(time.time() - p0)))
@@ -1815,7 +1885,7 @@ def _ensure_online_locked() -> str:
             if k != want_kind or (k, lip) in tried:
                 continue
             tlog("阶段 5：补登尝试 %s %s（attempts=1）" % (k, lip))
-            st, msg = _try_exit(k, lip, lidx, attempts=1, allow_wifi_reset=False, ssid=ssid, tried=tried)
+            st, msg = _try_exit(k, lip, lidx, attempts=1, allow_wifi_reset=False, ssid=ssid, tried=tried, force=force)
             if st == "ok":
                 if k == "有线":
                     return _close_wifi_if_confirmed(msg)
@@ -4849,7 +4919,7 @@ class _ConfigUI:
 
     def _run_test_bg(self):
         try:
-            self._q.put(("test", ensure_online()))
+            self._q.put(("test", ensure_online(force=True)))
         except Exception as e:
             self._q.put(("test", "测试异常：%s" % e))
 
